@@ -52,13 +52,14 @@ interface CatalogCardEntry {
 }
 
 export class CatalogCards {
-  static glyphs = ['yen', 'page', 'shield', 'person'] as const
+  static glyphs = ['yen', 'page', 'shield', 'person', 'transfer'] as const
 
   static entries: Record<string, CatalogCardEntry> = {
     'llm-api-cost-calculator': { glyph: 'yen', tags: ['多方案对比', 'USD / CNY', '图表'] },
     'text-formatter': { glyph: 'page', tags: ['JSON', 'XML', 'SQL'] },
     'privacy-profile-generator': { glyph: 'shield', tags: ['隐私保护', '本地生成'] },
     'random-persona-generator': { glyph: 'person', tags: ['人物档案', '一键复制', '本地历史'] },
+    'p2p-transfer': { glyph: 'transfer', tags: ['P2P 直连', '断点续传', '端到端加密'] },
   }
 
   static glyphFor(tool: CatalogTool): CatalogGlyph | 'square' {

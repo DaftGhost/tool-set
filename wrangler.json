@@ -15,12 +15,29 @@
   "assets": {
     "binding": "ASSETS",
     "run_worker_first": [
-      "/tools/random-persona-generator/api/*"
+      "/tools/random-persona-generator/api/*",
+      "/tools/p2p-transfer/api/*"
     ],
     "directory": "./site",
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "none"
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "P2P_SIGNALING",
+        "class_name": "P2pSignalingHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "P2pSignalingHub"
+      ]
+    }
+  ],
   "vars": {
     "PERSONA_DATASET_VERSION": "5b4cd35ab46490c1da1bd2b5a2324d6f871be180"
   },
@@ -36,6 +53,14 @@
       ],
       "vars": {
         "PERSONA_DATASET_VERSION": "5b4cd35ab46490c1da1bd2b5a2324d6f871be180"
+      },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "P2P_SIGNALING",
+            "class_name": "P2pSignalingHub"
+          }
+        ]
       }
     }
   },

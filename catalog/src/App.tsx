@@ -13,6 +13,7 @@ class ToolGlyph {
     if (glyph === 'page') return ToolGlyph.page()
     if (glyph === 'shield') return ToolGlyph.shield()
     if (glyph === 'person') return ToolGlyph.person()
+    if (glyph === 'transfer') return ToolGlyph.transfer()
     return ToolGlyph.square()
   }
 
@@ -44,6 +45,14 @@ class ToolGlyph {
     return (
       <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18">
         <path fill="currentColor" d="M12 4a3.4 3.4 0 1 1 0 6.8A3.4 3.4 0 0 1 12 4ZM6.3 19.6c.7-3.3 3-5 5.7-5s5 1.7 5.7 5c.1.6-.4 1.1-1 1.1H7.3c-.6 0-1.1-.5-1-1.1Z" />
+      </svg>
+    )
+  }
+
+  static transfer() {
+    return (
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none">
+        <path d="M5 8.5h13m0 0-3.2-3.2M18 8.5l-3.2 3.2M19 15.5H6m0 0 3.2-3.2M6 15.5l3.2 3.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     )
   }

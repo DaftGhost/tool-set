@@ -16,6 +16,8 @@ cd ../text-formatter
 corepack pnpm install --frozen-lockfile
 cd ../random-persona-generator
 corepack pnpm install --frozen-lockfile
+cd ../p2p-transfer
+corepack pnpm install --frozen-lockfile
 cd ../..
 ~~~
 
@@ -141,12 +143,15 @@ corepack pnpm run preview:workers --persist-to .wrangler/state
 
 配置和锁文件可以提交到 Git；Cloudflare 登录凭据及 `.wrangler/` 本地状态不应提交。静态资源配置参考 [Cloudflare 官方文档](https://developers.cloudflare.com/workers/static-assets/)。
 
+点对点传输工具使用单实例 SQLite Durable Object（绑定名 `P2P_SIGNALING`，类名 `P2pSignalingHub`）仅做配对信令转发与限流。首次引入 Durable Object 迁移时必须通过 `wrangler deploy`（合并到 `main` 自动部署或手动执行 `corepack pnpm run deploy`）生效；首次生效前，PR 预览使用的 `wrangler versions upload` 会拒绝包含未执行 DO 迁移的版本。
+
 ## 工具说明
 
 - [LLM API 成本计算器](tools/llm-api-cost-calculator/README.md)：查看该工具的功能、依赖和独立开发命令。
 - [隐私替代资料生成器](tools/privacy-profile-generator/README.md)：按地区生成双语的合成资料，并在浏览器本地管理历史。
 - [文本格式化](tools/text-formatter/README.md)：在浏览器中整理 JSON、XML 和 SQL，并保存自定义格式方案。
 - [随机人设生成器](tools/random-persona-generator/README.md)：通过 Worker 与 D1 从 NVIDIA 的 `nvidia/Nemotron-Personas-USA` 数据集抽取人物，集中展示姓名、正文使用人称代词（personal pronouns），支持英文结构化档案复制和最近 20 份浏览器本地历史。
+- [点对点传输](tools/p2p-transfer/README.md)：通过 SQLite Durable Object 轻量信令配对建立 1 对 1 WebRTC 直连，实时互传消息与文件（上限 256 MB、接收确认、页面内断点续传与 6 位指纹校验码），同时提供无服务端手动配对模式。
 
 ## 全局设计风格
 

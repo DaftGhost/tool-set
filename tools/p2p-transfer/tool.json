@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "kind": "browser",
+  "category": "文件传输",
+  "actionLabel": "开始传输",
+  "name": "点对点传输",
+  "summary": "通过轻量信令配对建立浏览器点对点直连，实时互传消息与文件，支持确认接收、断点续传与端到端指纹校验。",
+  "dev": {
+    "command": ["pnpm", "run", "dev", "--host", "{host}", "--port", "{port}", "--strictPort", "--base", "{basePath}"],
+    "install": ["pnpm", "install", "--frozen-lockfile"],
+    "environment": { "TOOL_HMR_CLIENT_PORT": "{rootPort}" },
+    "hmr": true,
+    "watch": ["src", "worker", "index.html", "vite.config.ts"]
+  },
+  "build": {
+    "install": ["pnpm", "install", "--frozen-lockfile"],
+    "command": ["pnpm", "run", "build"],
+    "outputDirectory": "dist"
+  }
+}

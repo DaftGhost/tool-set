@@ -1,0 +1,118 @@
+@layer theme, base, components, utilities;
+
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+
+@source ".";
+
+@import "../../../styles/theme.css";
+@import "../../../styles/base.css";
+@import "../../../shared/home-orb/home-orb.css";
+
+@layer base {
+  h1,
+  h2,
+  h3,
+  p,
+  ul,
+  ol {
+    margin: 0;
+  }
+
+  button,
+  a,
+  input,
+  textarea {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: default;
+    opacity: 0.52;
+  }
+
+  a {
+    color: var(--color-primary);
+    text-underline-offset: var(--spacing-1);
+  }
+}
+
+@utility pairing-grid {
+  display: grid;
+  align-items: stretch;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+
+  @media (width < theme(--breakpoint-stack)) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@utility pairing-code {
+  letter-spacing: 0.16em;
+  font-variant-numeric: tabular-nums;
+}
+
+@utility qr-box {
+  width: 168px;
+  height: 168px;
+  flex-shrink: 0;
+}
+
+@utility status-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+}
+
+@utility timeline-stage {
+  min-height: 360px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+@utility bubble-frame {
+  max-width: min(82%, 560px);
+
+  @media (width < theme(--breakpoint-phone)) {
+    max-width: 94%;
+  }
+}
+
+@utility progress-track {
+  height: 6px;
+  overflow: hidden;
+  width: 100%;
+  background: var(--color-line-soft);
+  border-radius: var(--radius-full);
+}
+
+@utility progress-fill {
+  height: 100%;
+  background: var(--color-primary);
+  border-radius: var(--radius-full);
+  transition: width 150ms ease;
+}
+
+@utility manual-textarea {
+  min-height: 112px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+@utility composer-textarea {
+  min-height: 56px;
+  max-height: 160px;
+  resize: vertical;
+}
+
+@utility drop-active {
+  outline: 2px dashed var(--color-primary);
+  outline-offset: -4px;
+  background: var(--color-primary-soft);
+}
