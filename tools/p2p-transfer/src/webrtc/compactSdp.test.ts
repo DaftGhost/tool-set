@@ -232,6 +232,10 @@ describe('compactSdp', () => {
       kind: 'offline-offer',
       raw: offerToken,
     })
+    expect(inspectScannedPayload(`https://example.com/tools/p2p-transfer/#manualOffer=${encodeURIComponent(offerToken)}`)).toEqual({
+      kind: 'offline-offer',
+      raw: offerToken,
+    })
     expect(inspectScannedPayload(answerToken)).toEqual({ kind: 'offline-answer', raw: answerToken })
     expect(inspectScannedPayload(JSON.stringify({ type: 'offer', sdp: offerSdp })).kind).toBe('offline-offer')
     expect(inspectScannedPayload('hello world')).toEqual({ kind: 'unknown' })

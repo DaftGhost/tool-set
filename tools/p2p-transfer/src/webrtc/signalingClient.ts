@@ -1,4 +1,9 @@
-import { apiPrefix, reconnectGraceMs } from '../protocol/signalingTypes.ts'
+import {
+  apiPrefix,
+  reconnectGraceMs,
+  WS_AUTH_PROTOCOL_PREFIX,
+  WS_SUBPROTOCOL,
+} from '../protocol/signalingTypes.ts'
 import type {
   ClientSignalMessage,
   CreateRoomResponse,
@@ -121,7 +126,7 @@ export class SignalingClient {
 
   private buildWsUrl(): string {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${protocol}//${window.location.host}${apiPrefix}/rooms/${encodeURIComponent(this.code)}/ws?token=${encodeURIComponent(this.token)}`
+    return `${protocol}//${window.location.host}${apiPrefix}/rooms/${encodeURIComponent(this.code)}/ws`
   }
 
   private connectNow(): void {
@@ -130,7 +135,7 @@ export class SignalingClient {
     this.clearPingTimer()
     this.callbacks.onSocketState('connecting')
 
-    const ws = new WebSocket(this.buildWsUrl())
+    const ws = new WebSocket(this.buildWsUrl(), [WS_SUBPROTOCOL, `${WS_AUTH_PROTOCOL_PREFIX}${this.token}`])
     this.socket = ws
 
     ws.onopen = () => {

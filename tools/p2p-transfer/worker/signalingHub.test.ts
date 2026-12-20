@@ -1,6 +1,16 @@
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { maxActiveRooms, reconnectGraceMs, roomMaxLifetimeMs, roomWaitTtlMs, wsAuthFailureRateLimit, wsMessageRateLimit } from '../src/protocol/signalingTypes.ts'
+import {
+  maxActiveRooms,
+  reconnectGraceMs,
+  roomMaxLifetimeMs,
+  roomWaitTtlMs,
+  WS_AUTH_PROTOCOL_PREFIX,
+  WS_SUBPROTOCOL,
+  wsAuthFailureRateLimit,
+  wsMessageRateLimit,
+} from '../src/protocol/signalingTypes.ts'
+import { handleSignalingRequest } from './signalingApi.ts'
 import type { HubStateLike } from './signalingHub.ts'
 import { P2pSignalingHub } from './signalingHub.ts'
 
@@ -82,6 +92,7 @@ function createHarness(initialNow = 1_700_000_000_000) {
 
   return {
     hub,
+    db,
     advance(ms: number) {
       now += ms
     },
@@ -171,20 +182,29 @@ describe('P2pSignalingHub', () => {
     const joinRes = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/join`, { method: 'POST' }, '10.0.2.2'))
     const joined = await joinRes.json() as { peerToken: string }
 
-    const wsHeaders = { upgrade: 'websocket' }
-    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=${created.body.peerToken}`, { headers: wsHeaders }, '10.0.2.1'))
+    const wsHeadersA = { upgrade: 'websocket', 'sec-websocket-protocol': `${WS_SUBPROTOCOL}, ${WS_AUTH_PROTOCOL_PREFIX}${created.body.peerToken}` }
+    const wsHeadersB = { upgrade: 'websocket', 'sec-websocket-protocol': `${WS_SUBPROTOCOL}, ${WS_AUTH_PROTOCOL_PREFIX}${joined.peerToken}` }
+    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws`, { headers: wsHeadersA }, '10.0.2.1'))
     const serverA = harness.popServerSocket()
 
-    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=${joined.peerToken}`, { headers: wsHeaders }, '10.0.2.2'))
+    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws`, { headers: wsHeadersB }, '10.0.2.2'))
     const serverB = harness.popServerSocket()
 
-    // Forward valid signal
-    await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'offer', payload: { type: 'offer', sdp: 'v=0' } }))
-    expect(serverB.parsedMessages().some((m) => m.type === 'signal' && m.signalType === 'offer')).toBe(true)
+    // Query-string token auth must be rejected.
+    const queryTokenRes = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=${created.body.peerToken}`, { headers: { upgrade: 'websocket' } }, '10.0.2.1'))
+    expect(queryTokenRes.status).toBe(403)
 
-    // Reject oversized/unsupported message
+    // Forward valid signal and strip unexpected fields
+    await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'offer', payload: { type: 'offer', sdp: 'v=0\r\na=mid:0', extra: 'drop-me' } }))
+    const forwardedOffer = serverB.parsedMessages().find((m) => m.type === 'signal' && m.signalType === 'offer')
+    expect(forwardedOffer).toBeDefined()
+    expect((forwardedOffer!.payload as Record<string, unknown>).extra).toBeUndefined()
+
+    // Reject unsupported signal or invalid SDP/ICE payload
     await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'chat', text: 'forbidden' }))
     expect(serverA.parsedMessages().some((m) => m.type === 'error' && m.error === 'UNSUPPORTED_SIGNAL')).toBe(true)
+    await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'offer', payload: { type: 'offer', sdp: 'not-sdp' } }))
+    expect(serverA.parsedMessages().filter((m) => m.type === 'error' && m.error === 'UNSUPPORTED_SIGNAL')).toHaveLength(2)
 
     // Simulate A disconnect and reconnect within grace
     serverA.close()
@@ -192,7 +212,7 @@ describe('P2pSignalingHub', () => {
     expect(serverB.parsedMessages().some((m) => m.type === 'peer-status' && m.peerOnline === false)).toBe(true)
 
     harness.advance(reconnectGraceMs - 5_000)
-    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=${created.body.peerToken}`, { headers: wsHeaders }, '10.0.2.1'))
+    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws`, { headers: wsHeadersA }, '10.0.2.1'))
     const serverA2 = harness.popServerSocket()
     expect(serverA2.parsedMessages().some((m) => m.type === 'welcome' && m.peerOnline === true)).toBe(true)
 
@@ -204,24 +224,29 @@ describe('P2pSignalingHub', () => {
     expect(serverB.closed).toBe(true)
   })
 
-  it('rate limits excessive WS messages and auth failures and expires rooms at 4h max lifetime', async () => {
+  it('rate limits excessive WS messages and auth failures and expires rooms at 2h max lifetime', async () => {
     const harness = createHarness()
     const created = await createAndParse(harness.hub, '10.0.3.1')
-    const wsHeaders = { upgrade: 'websocket' }
-    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=${created.body.peerToken}`, { headers: wsHeaders }, '10.0.3.1'))
+    const wsHeadersA = { upgrade: 'websocket', 'sec-websocket-protocol': `${WS_SUBPROTOCOL}, ${WS_AUTH_PROTOCOL_PREFIX}${created.body.peerToken}` }
+    const wsHeadersBad = { upgrade: 'websocket', 'sec-websocket-protocol': `${WS_SUBPROTOCOL}, ${WS_AUTH_PROTOCOL_PREFIX}0000000000000000` }
+    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws`, { headers: wsHeadersA }, '10.0.3.1'))
     const serverA = harness.popServerSocket()
 
+    // Reject non-candidate garbage strings on ICE signal before hitting rate limit.
+    await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'ice', payload: { candidate: 'not-a-candidate' } }))
+    expect(serverA.parsedMessages().some((m) => m.type === 'error' && m.error === 'UNSUPPORTED_SIGNAL')).toBe(true)
+
     for (let i = 0; i < wsMessageRateLimit.limit; i += 1) {
-      await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'ice', payload: { candidate: 'c' } }))
+      await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'ice', payload: { candidate: 'candidate:1 1 udp 100 192.0.2.1 5000 typ host' } }))
     }
-    await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'ice', payload: { candidate: 'overflow' } }))
+    await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'ice', payload: { candidate: 'candidate:2 1 udp 100 192.0.2.1 5001 typ host' } }))
     expect(serverA.parsedMessages().some((m) => m.type === 'error' && m.error === 'RATE_LIMITED')).toBe(true)
 
     for (let i = 0; i < wsAuthFailureRateLimit.limit; i += 1) {
-      const bad = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=wrong`, { headers: wsHeaders }, '10.0.3.99'))
+      const bad = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws`, { headers: wsHeadersBad }, '10.0.3.99'))
       expect(bad.status).toBe(403)
     }
-    const blocked = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=wrong`, { headers: wsHeaders }, '10.0.3.99'))
+    const blocked = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws`, { headers: wsHeadersBad }, '10.0.3.99'))
     expect(blocked.status).toBe(429)
 
     // Delete room explicitly with valid peer token.
@@ -231,13 +256,70 @@ describe('P2pSignalingHub', () => {
     expect(okDel.status).toBe(200)
     expect(serverA.closed).toBe(true)
 
-    // 4h max lifetime cleanup.
+    // 2h max lifetime cleanup.
     const room2 = await createAndParse(harness.hub, '10.0.4.1')
     await harness.hub.fetch(makeRequest(`/rooms/${room2.body.code}/join`, { method: 'POST' }, '10.0.4.2'))
     harness.advance(roomMaxLifetimeMs + 1)
     await harness.hub.alarm()
     const afterMax = await harness.hub.fetch(makeRequest(`/rooms/${room2.body.code}/join`, { method: 'POST' }, '10.0.4.3'))
     expect(afterMax.status).toBe(404)
+  })
+
+  it('stores only salted HMAC hashes of IPs in SQLite and rejects cross-origin signaling requests', async () => {
+    const harness = createHarness()
+    const rawIpA = '203.0.113.42'
+    const rawIpB = '198.51.100.77'
+    const created = await createAndParse(harness.hub, rawIpA)
+    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/join`, { method: 'POST' }, rawIpB))
+
+    const roomRows = harness.db.prepare('SELECT slot_a_ip, slot_b_ip FROM rooms').all() as Array<{ slot_a_ip: string; slot_b_ip: string }>
+    const rateRows = harness.db.prepare('SELECT ip FROM rate_events').all() as Array<{ ip: string }>
+    expect(JSON.stringify(roomRows)).not.toContain(rawIpA)
+    expect(JSON.stringify(roomRows)).not.toContain(rawIpB)
+    expect(JSON.stringify(rateRows)).not.toContain(rawIpA)
+    expect(roomRows[0]!.slot_a_ip).toMatch(/^[0-9a-f]{32}$/)
+
+    const captured: { headers: Headers | null } = { headers: null }
+    const stub = {
+      fetch: async (req: Request) => {
+        captured.headers = req.headers
+        return new Response('ok', { status: 200 })
+      },
+    }
+    const hubNs = { idFromName: () => 'id', get: () => stub }
+
+    const crossSite = await handleSignalingRequest(new Request('https://example.com/tools/p2p-transfer/api/rooms', {
+      method: 'POST',
+      headers: { origin: 'https://evil.example' },
+    }), { hub: hubNs })
+    expect(crossSite?.status).toBe(403)
+    expect(crossSite?.headers.get('x-frame-options')).toBe('DENY')
+
+    const secFetchCross = await handleSignalingRequest(new Request('https://example.com/tools/p2p-transfer/api/rooms', {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'cross-site' },
+    }), { hub: hubNs })
+    expect(secFetchCross?.status).toBe(403)
+
+    const sameOrigin = await handleSignalingRequest(new Request('https://example.com/tools/p2p-transfer/api/rooms', {
+      method: 'POST',
+      headers: {
+        origin: 'https://example.com',
+        cookie: 'session=secret',
+        authorization: 'Bearer topsecret',
+        'x-forwarded-for': '9.9.9.9',
+      },
+    }), { hub: hubNs })
+    expect(sameOrigin?.status).toBe(200)
+    expect(captured.headers?.get('cookie')).toBeNull()
+    expect(captured.headers?.get('authorization')).toBeNull()
+    expect(captured.headers?.get('x-forwarded-for')).toBeNull()
+
+    const localDevProxy = await handleSignalingRequest(new Request('http://127.0.0.1:5173/tools/p2p-transfer/api/rooms', {
+      method: 'POST',
+      headers: { origin: 'http://192.168.5.14:5173' },
+    }), { hub: hubNs })
+    expect(localDevProxy?.status).toBe(200)
   })
 
   it('upgrades a legacy rooms table missing max_expires_at cleanly', async () => {

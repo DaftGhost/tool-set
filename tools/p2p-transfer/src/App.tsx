@@ -25,8 +25,10 @@ function readInitialJoinCode(): string {
 
 function readInitialManualOffer(): string {
   if (typeof window === 'undefined') return ''
-  const raw = new URLSearchParams(window.location.search).get('manualOffer')?.trim() ?? ''
-  return raw.startsWith(COMPACT_SDP_PREFIX) ? raw : ''
+  const hashRaw = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('manualOffer')?.trim() ?? ''
+  if (hashRaw.startsWith(COMPACT_SDP_PREFIX)) return hashRaw
+  const searchRaw = new URLSearchParams(window.location.search).get('manualOffer')?.trim() ?? ''
+  return searchRaw.startsWith(COMPACT_SDP_PREFIX) ? searchRaw : ''
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -46,8 +48,7 @@ function buildManualOfferUrl(token: string): string {
   if (isLoopbackHost(window.location.hostname)) return ''
   const url = new URL(window.location.href)
   url.search = ''
-  url.hash = ''
-  url.searchParams.set('manualOffer', token)
+  url.hash = `manualOffer=${encodeURIComponent(token)}`
   return url.toString()
 }
 
@@ -164,10 +165,18 @@ export function P2pTransferApp({
     transferRef.current = controller
     peerRef.current = manager
 
-    if (typeof window !== 'undefined' && (window.location.search.includes('manualOffer=') || window.location.search.includes('code='))) {
+    if (typeof window !== 'undefined' && (window.location.search.includes('manualOffer=') || window.location.search.includes('code=') || window.location.hash.includes('manualOffer='))) {
       const cleanUrl = new URL(window.location.href)
       cleanUrl.searchParams.delete('manualOffer')
       cleanUrl.searchParams.delete('code')
+      if (cleanUrl.hash) {
+        const hashParams = new URLSearchParams(cleanUrl.hash.replace(/^#/, ''))
+        if (hashParams.has('manualOffer')) {
+          hashParams.delete('manualOffer')
+          const nextHash = hashParams.toString()
+          cleanUrl.hash = nextHash ? `#${nextHash}` : ''
+        }
+      }
       window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`)
     }
 

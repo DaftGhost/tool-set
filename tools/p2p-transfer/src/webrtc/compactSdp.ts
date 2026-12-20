@@ -273,15 +273,23 @@ export function encodeCompactSdp(
   }
 }
 
+function extractManualParamFromUrl(url: URL, key: 'manualOffer' | 'manualAnswer'): string | null {
+  const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''))
+  const fromHash = hashParams.get(key)?.trim()
+  if (fromHash) return fromHash
+  const fromSearch = url.searchParams.get(key)?.trim()
+  return fromSearch || null
+}
+
 export function extractCompactTokenFromInput(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
     try {
       const url = new URL(trimmed)
-      const offer = url.searchParams.get('manualOffer')
-      if (offer) return offer.trim()
-      const answer = url.searchParams.get('manualAnswer')
-      if (answer) return answer.trim()
+      const offer = extractManualParamFromUrl(url, 'manualOffer')
+      if (offer) return offer
+      const answer = extractManualParamFromUrl(url, 'manualAnswer')
+      if (answer) return answer
     } catch {
       return trimmed
     }
@@ -458,10 +466,10 @@ export function inspectScannedPayload(raw: string): ScannedPayload {
       const url = new URL(trimmed)
       const code = url.searchParams.get('code')?.trim() ?? ''
       if (/^\d{6}$/.test(code)) return { kind: 'online-code', code }
-      const offer = url.searchParams.get('manualOffer')?.trim()
+      const offer = extractManualParamFromUrl(url, 'manualOffer')
       if (offer) extracted = offer
       else {
-        const answer = url.searchParams.get('manualAnswer')?.trim()
+        const answer = extractManualParamFromUrl(url, 'manualAnswer')
         if (answer) extracted = answer
       }
     } catch {

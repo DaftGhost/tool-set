@@ -4,50 +4,18 @@ import {
   FILE_ACK_INTERVAL_BYTES,
   FILE_CHUNK_SIZE,
   MAX_FILE_SIZE_BYTES,
+  MAX_TIMELINE_ITEMS,
+  MAX_TRACKED_CHAT_IDS,
   parseControlMessage,
   safeDownloadMimeType,
   sanitizeFileName,
 } from '../protocol/channelProtocol.ts'
 import type { ControlMessage } from '../protocol/channelProtocol.ts'
-import { formatBytes, WakeLockManager } from './transferHelpers.ts'
+import { formatBytes, validateIncomingOfferLimits, WakeLockManager } from './transferHelpers.ts'
+import type { ChatTimelineItem, FileTimelineItem, FileTransferStatus, TimelineItem } from './transferHelpers.ts'
 
 export { formatBytes }
-
-export type FileTransferStatus =
-  | 'awaiting-accept'
-  | 'pending-approval'
-  | 'transferring'
-  | 'paused-reconnecting'
-  | 'completed'
-  | 'rejected'
-  | 'cancelled'
-  | 'failed'
-
-export interface ChatTimelineItem {
-  kind: 'chat'
-  id: string
-  direction: 'self' | 'peer'
-  text: string
-  sentAt: number
-  delivery: 'pending' | 'sent' | 'received'
-}
-
-export interface FileTimelineItem {
-  kind: 'file'
-  fileId: string
-  direction: 'self' | 'peer'
-  name: string
-  size: number
-  mimeType: string
-  sentAt: number
-  status: FileTransferStatus
-  transferredBytes: number
-  speedBytesPerSec: number
-  downloadUrl?: string
-  error?: string
-}
-
-export type TimelineItem = ChatTimelineItem | FileTimelineItem
+export type { ChatTimelineItem, FileTimelineItem, FileTransferStatus, TimelineItem }
 
 export interface TransferTransport {
   sendText(text: string): boolean
@@ -113,6 +81,20 @@ export class TransferController {
     return this.items
   }
 
+  private appendTimelineItem(item: TimelineItem): void {
+    const next = [...this.items, item]
+    if (next.length > MAX_TIMELINE_ITEMS) {
+      const evicted = next.splice(0, next.length - MAX_TIMELINE_ITEMS)
+      for (const old of evicted) {
+        if (old.kind === 'file' && old.downloadUrl) {
+          URL.revokeObjectURL(old.downloadUrl)
+        }
+      }
+    }
+    this.items = next
+    this.emit()
+  }
+
   private emit(): void {
     this.onChange([...this.items])
     void this.syncWakeLock()
@@ -176,11 +158,7 @@ export class TransferController {
     const sentAt = Date.now()
     const payload: ControlMessage & { type: 'chat' } = { type: 'chat', id, text: trimmed, sentAt }
     this.pendingChats.set(id, payload)
-    this.items = [
-      ...this.items,
-      { kind: 'chat', id, direction: 'self', text: trimmed, sentAt, delivery: 'pending' },
-    ]
-    this.emit()
+    this.appendTimelineItem({ kind: 'chat', id, direction: 'self', text: trimmed, sentAt, delivery: 'pending' })
     this.sendControl(payload)
   }
 
@@ -209,22 +187,18 @@ export class TransferController {
       lastSampleBytes: 0,
     }
     this.outgoingFiles.set(fileId, state)
-    this.items = [
-      ...this.items,
-      {
-        kind: 'file',
-        fileId,
-        direction: 'self',
-        name: file.name,
-        size: file.size,
-        mimeType: file.type || 'application/octet-stream',
-        sentAt,
-        status: 'awaiting-accept',
-        transferredBytes: 0,
-        speedBytesPerSec: 0,
-      },
-    ]
-    this.emit()
+    this.appendTimelineItem({
+      kind: 'file',
+      fileId,
+      direction: 'self',
+      name: file.name,
+      size: file.size,
+      mimeType: file.type || 'application/octet-stream',
+      sentAt,
+      status: 'awaiting-accept',
+      transferredBytes: 0,
+      speedBytesPerSec: 0,
+    })
     this.sendControl({
       type: 'file-offer',
       fileId,
@@ -299,19 +273,19 @@ export class TransferController {
       case 'chat':
         this.sendControl({ type: 'chat-ack', id: message.id })
         if (this.receivedChatIds.has(message.id)) return
+        if (this.receivedChatIds.size >= MAX_TRACKED_CHAT_IDS) {
+          const oldestId = this.receivedChatIds.values().next().value
+          if (oldestId !== undefined) this.receivedChatIds.delete(oldestId)
+        }
         this.receivedChatIds.add(message.id)
-        this.items = [
-          ...this.items,
-          {
-            kind: 'chat',
-            id: message.id,
-            direction: 'peer',
-            text: message.text,
-            sentAt: message.sentAt,
-            delivery: 'received',
-          },
-        ]
-        this.emit()
+        this.appendTimelineItem({
+          kind: 'chat',
+          id: message.id,
+          direction: 'peer',
+          text: message.text,
+          sentAt: message.sentAt,
+          delivery: 'received',
+        })
         return
       case 'chat-ack':
         this.pendingChats.delete(message.id)
@@ -362,13 +336,22 @@ export class TransferController {
   }
 
   private handleFileOffer(message: ControlMessage & { type: 'file-offer' }): void {
-    if (message.size <= 0 || message.size > MAX_FILE_SIZE_BYTES) {
-      this.sendControl({ type: 'file-reject', fileId: message.fileId, reason: 'SIZE_LIMIT_EXCEEDED' })
-      this.onNotice(`已自动拒绝超限文件「${message.name}」（上限 256 MB）。`)
+    const safeName = sanitizeFileName(message.name)
+    if (this.incomingFiles.has(message.fileId)) return
+    let activeBytes = 0
+    for (const active of this.incomingFiles.values()) activeBytes += active.size
+    const rejection = validateIncomingOfferLimits(
+      message.size,
+      safeName,
+      this.incomingFiles.size,
+      activeBytes,
+      this.tagToFileId.has(message.transferTag),
+    )
+    if (rejection) {
+      this.sendControl({ type: 'file-reject', fileId: message.fileId, reason: rejection.reason })
+      if (rejection.notice) this.onNotice(rejection.notice)
       return
     }
-    if (this.incomingFiles.has(message.fileId)) return
-    const safeName = sanitizeFileName(message.name)
     const safeMime = safeDownloadMimeType(message.mimeType)
     const state: IncomingFileState = {
       fileId: message.fileId,
@@ -386,22 +369,18 @@ export class TransferController {
     }
     this.incomingFiles.set(message.fileId, state)
     this.tagToFileId.set(message.transferTag, message.fileId)
-    this.items = [
-      ...this.items,
-      {
-        kind: 'file',
-        fileId: message.fileId,
-        direction: 'peer',
-        name: safeName,
-        size: message.size,
-        mimeType: safeMime,
-        sentAt: message.sentAt,
-        status: 'pending-approval',
-        transferredBytes: 0,
-        speedBytesPerSec: 0,
-      },
-    ]
-    this.emit()
+    this.appendTimelineItem({
+      kind: 'file',
+      fileId: message.fileId,
+      direction: 'peer',
+      name: safeName,
+      size: message.size,
+      mimeType: safeMime,
+      sentAt: message.sentAt,
+      status: 'pending-approval',
+      transferredBytes: 0,
+      speedBytesPerSec: 0,
+    })
   }
 
   private handleRemoteCancel(fileId: string): void {

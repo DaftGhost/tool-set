@@ -58,14 +58,16 @@ describe('channelProtocol', () => {
     expect(parsed).toEqual({ type: 'file-ack', fileId: 'f1', receivedBytes: 1024 })
   })
 
-  it('sanitizes filenames and downgrades active web mime types', () => {
+  it('sanitizes filenames including BiDi controls and forces octet-stream for downloaded blobs', () => {
     expect(sanitizeFileName('../../evil/report\x00.pdf')).toBe('_.._evil_report.pdf')
+    expect(sanitizeFileName('photo\u202Egpj.exe')).toBe('photogpj.exe')
     expect(sanitizeFileName('...hidden.txt')).toBe('hidden.txt')
     expect(sanitizeFileName('   ')).toBe('download.bin')
 
     expect(safeDownloadMimeType('text/html; charset=utf-8')).toBe('application/octet-stream')
     expect(safeDownloadMimeType('IMAGE/SVG+XML')).toBe('application/octet-stream')
     expect(safeDownloadMimeType('application/javascript')).toBe('application/octet-stream')
-    expect(safeDownloadMimeType('application/pdf')).toBe('application/pdf')
+    expect(safeDownloadMimeType('text/xml')).toBe('application/octet-stream')
+    expect(safeDownloadMimeType('application/pdf')).toBe('application/octet-stream')
   })
 })

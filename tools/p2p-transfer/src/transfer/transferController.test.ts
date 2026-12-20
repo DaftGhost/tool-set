@@ -259,4 +259,80 @@ describe('TransferController', () => {
     await flush()
     expect(pair.controllerB.getItems()).toHaveLength(0)
   })
+
+  it('rejects duplicate transferTag, caps concurrent/total incoming files, and sanitizes oversize notices', async () => {
+    const pair = createLinkedPair()
+    pair.openChannel(false)
+
+    // Sanitizes BiDi/path chars in oversize notice.
+    pair.controllerB.handleMessage(JSON.stringify({
+      type: 'file-offer',
+      fileId: 'over-bidi',
+      transferTag: 1,
+      name: '../evil\u202Egpj.exe',
+      size: MAX_FILE_SIZE_BYTES + 1,
+      mimeType: 'application/octet-stream',
+      chunkSize: FILE_CHUNK_SIZE,
+      sentAt: Date.now(),
+    }))
+    expect(pair.noticesB[0]).not.toContain('\u202E')
+    expect(pair.noticesB[0]).not.toContain('../')
+
+    // Duplicate transferTag rejected without replacing existing offer.
+    pair.controllerB.handleMessage(JSON.stringify({
+      type: 'file-offer',
+      fileId: 'first',
+      transferTag: 10,
+      name: 'first.bin',
+      size: 100 * 1024 * 1024,
+      mimeType: 'application/octet-stream',
+      chunkSize: FILE_CHUNK_SIZE,
+      sentAt: Date.now(),
+    }))
+    pair.controllerB.handleMessage(JSON.stringify({
+      type: 'file-offer',
+      fileId: 'dup-tag',
+      transferTag: 10,
+      name: 'dup.bin',
+      size: 1024,
+      mimeType: 'application/octet-stream',
+      chunkSize: FILE_CHUNK_SIZE,
+      sentAt: Date.now(),
+    }))
+    expect(pair.controllerB.getItems()).toHaveLength(1)
+
+    // Total incoming bytes cap (512 MB).
+    for (let i = 0; i < 5; i += 1) {
+      pair.controllerB.handleMessage(JSON.stringify({
+        type: 'file-offer',
+        fileId: `big-${i}`,
+        transferTag: 20 + i,
+        name: `big-${i}.bin`,
+        size: 100 * 1024 * 1024,
+        mimeType: 'application/octet-stream',
+        chunkSize: FILE_CHUNK_SIZE,
+        sentAt: Date.now(),
+      }))
+    }
+    expect(pair.controllerB.getItems()).toHaveLength(5)
+    expect(pair.noticesB.some((n) => n.includes('512 MB'))).toBe(true)
+
+    // Concurrent incoming file count cap (16).
+    const smallPair = createLinkedPair()
+    smallPair.openChannel(false)
+    for (let i = 0; i < 18; i += 1) {
+      smallPair.controllerB.handleMessage(JSON.stringify({
+        type: 'file-offer',
+        fileId: `s-${i}`,
+        transferTag: i + 1,
+        name: `s-${i}.bin`,
+        size: 1024,
+        mimeType: 'application/octet-stream',
+        chunkSize: FILE_CHUNK_SIZE,
+        sentAt: Date.now(),
+      }))
+    }
+    expect(smallPair.controllerB.getItems()).toHaveLength(16)
+    expect(smallPair.noticesB.some((n) => n.includes('待处理接收文件过多'))).toBe(true)
+  })
 })

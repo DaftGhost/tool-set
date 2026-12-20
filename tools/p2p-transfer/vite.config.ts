@@ -11,5 +11,5 @@ export default defineConfig(({ command }) => ({
       ? { hmr: { clientPort: Number(process.env.TOOL_HMR_CLIENT_PORT) } }
       : {}),
   },
-  build: { sourcemap: true },
+  build: { sourcemap: false },
 }))

@@ -155,6 +155,18 @@ export async function buildSite({
 
   await validatePublishedToolOutputs(resolvedOutputDir, tools.map(({ slug }) => slug))
   await writeFile(path.join(resolvedOutputDir, 'tools.json'), `${JSON.stringify({ schemaVersion: 1, tools }, null, 2)}\n`)
+  if (tools.some((tool) => tool.slug === 'p2p-transfer')) {
+    const headers = [
+      '/tools/p2p-transfer/*',
+      '  X-Frame-Options: DENY',
+      '  X-Content-Type-Options: nosniff',
+      '  Referrer-Policy: no-referrer',
+      '  Permissions-Policy: camera=(self), microphone=(), geolocation=()',
+      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      '',
+    ].join('\n')
+    await writeFile(path.join(resolvedOutputDir, '_headers'), headers)
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

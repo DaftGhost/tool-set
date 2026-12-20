@@ -16,6 +16,8 @@ import {
   MANUAL_WAIT_TIMEOUT_MESSAGE,
   MANUAL_WAIT_TIMEOUT_MS,
   MAX_MISSED_PONGS,
+  sanitizeOutgoingIceCandidate,
+  sanitizeOutgoingSdp,
   waitForIceGathering,
   WEBRTC_UNAVAILABLE_MESSAGE,
 } from './peerConnectionConfig.ts'
@@ -102,6 +104,7 @@ export class PeerConnectionManager {
     this.hasConnectedOnce = false
     this.peerOnline = initialPeerOnline
     this.iceRestartAttempts = 0
+    this.sessionCertificate = null
     this.callbacks.onSafetyCode(null)
     this.callbacks.onRtt(null)
     await this.ensureCertificate()
@@ -127,6 +130,7 @@ export class PeerConnectionManager {
     this.mode = 'manual'
     this.slot = 'A'
     this.hasConnectedOnce = false
+    this.sessionCertificate = null
     this.callbacks.onSafetyCode(null)
     await this.ensureCertificate()
 
@@ -150,6 +154,7 @@ export class PeerConnectionManager {
     this.mode = 'manual'
     this.slot = 'B'
     this.hasConnectedOnce = false
+    this.sessionCertificate = null
     this.callbacks.onSafetyCode(null)
     await this.ensureCertificate()
 
@@ -189,6 +194,7 @@ export class PeerConnectionManager {
     this.disposed = true
     this.signaling?.close(true)
     this.signaling = null
+    this.sessionCertificate = null
     this.cleanupSession()
     this.callbacks.onPhase('closed')
   }
@@ -214,14 +220,14 @@ export class PeerConnectionManager {
     this.failureReported = false
     this.candidates.reset()
 
-    const pc = createConfiguredPeerConnection(this.sessionCertificate)
+    const pc = createConfiguredPeerConnection(this.sessionCertificate, this.mode)
     this.pc = pc
 
     pc.onicecandidate = (event) => {
       if (event.candidate?.candidate) this.candidates.recordLocalLine(event.candidate.candidate)
       if (this.mode !== 'online' || !event.candidate) return
-      const payload: SignalIcePayload = event.candidate.toJSON() as SignalIcePayload
-      this.signaling?.send({ type: 'ice', payload })
+      const payload = sanitizeOutgoingIceCandidate(event.candidate.toJSON() as SignalIcePayload)
+      if (payload) this.signaling?.send({ type: 'ice', payload })
     }
 
     pc.onnegotiationneeded = () => {
@@ -364,7 +370,7 @@ export class PeerConnectionManager {
         type: 'offer',
         payload: {
           type: 'offer',
-          sdp: this.pc.localDescription?.sdp ?? '',
+          sdp: sanitizeOutgoingSdp(this.pc.localDescription?.sdp ?? ''),
           ...(fresh ? { fresh: true } : {}),
         },
       })
@@ -427,7 +433,7 @@ export class PeerConnectionManager {
           await pc.setLocalDescription(answer)
           this.signaling?.send({
             type: 'answer',
-            payload: { type: 'answer', sdp: pc.localDescription?.sdp ?? '' },
+            payload: { type: 'answer', sdp: sanitizeOutgoingSdp(pc.localDescription?.sdp ?? '') },
           })
         }
         await this.refreshSafetyCode()

@@ -1,3 +1,5 @@
+import type { SignalIcePayload } from '../protocol/signalingTypes.ts'
+
 export type ConnectionPhase =
   | 'idle'
   | 'waiting-peer'
@@ -19,12 +21,18 @@ export interface PeerCallbacks {
   onPeerOnline(online: boolean): void
 }
 
-export const RTC_CONFIG: RTCConfiguration = {
+export const ONLINE_RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
   ],
 }
+
+export const MANUAL_RTC_CONFIG: RTCConfiguration = {
+  iceServers: [],
+}
+
+export const RTC_CONFIG: RTCConfiguration = ONLINE_RTC_CONFIG
 
 export const CONNECT_TIMEOUT_MS = 15_000
 export const MANUAL_CONNECT_TIMEOUT_MS = 30_000
@@ -42,6 +50,40 @@ export function isWebRtcAvailable(): boolean {
   return typeof RTCPeerConnection === 'function'
 }
 
+export function sanitizeOutgoingIceCandidate(raw: SignalIcePayload): SignalIcePayload | null {
+  const line = typeof raw.candidate === 'string' ? raw.candidate.trim() : ''
+  if (!line) return null
+  const match = line.match(/^(?:a=)?candidate:\S+\s+\d+\s+\S+\s+\d+\s+(\S+)\s+\d+\s+typ\s+(\S+)/i)
+  if (!match) return null
+  const address = match[1]!.toLowerCase()
+  const type = match[2]!.toLowerCase()
+  if (address.startsWith('127.') || address === '::1' || address.startsWith('169.254.') || address.startsWith('fe80:')) {
+    return null
+  }
+  const cleanedLine = type === 'srflx'
+    ? line.replace(/\braddr\s+\S+\s+rport\s+\d+/i, 'raddr 0.0.0.0 rport 0')
+    : line
+  return {
+    candidate: cleanedLine,
+    ...(raw.sdpMid !== undefined ? { sdpMid: raw.sdpMid } : {}),
+    ...(raw.sdpMLineIndex !== undefined ? { sdpMLineIndex: raw.sdpMLineIndex } : {}),
+    ...(raw.usernameFragment !== undefined ? { usernameFragment: raw.usernameFragment } : {}),
+  }
+}
+
+export function sanitizeOutgoingSdp(sdp: string): string {
+  const out: string[] = []
+  for (const line of sdp.split(/\r?\n/)) {
+    if (!line.startsWith('a=candidate:')) {
+      out.push(line)
+      continue
+    }
+    const sanitized = sanitizeOutgoingIceCandidate({ candidate: line })
+    if (sanitized) out.push(sanitized.candidate)
+  }
+  return out.join('\r\n')
+}
+
 export async function createSessionCertificate(): Promise<RTCCertificate | null> {
   if (!isWebRtcAvailable() || typeof RTCPeerConnection.generateCertificate !== 'function') return null
   try {
@@ -52,13 +94,17 @@ export async function createSessionCertificate(): Promise<RTCCertificate | null>
   }
 }
 
-export function createConfiguredPeerConnection(certificate: RTCCertificate | null): RTCPeerConnection {
+export function createConfiguredPeerConnection(
+  certificate: RTCCertificate | null,
+  mode: 'online' | 'manual' = 'online',
+): RTCPeerConnection {
   if (!isWebRtcAvailable()) {
     throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
   }
+  const baseConfig = mode === 'manual' ? MANUAL_RTC_CONFIG : ONLINE_RTC_CONFIG
   const config: RTCConfiguration = certificate
-    ? { ...RTC_CONFIG, certificates: [certificate] }
-    : RTC_CONFIG
+    ? { ...baseConfig, certificates: [certificate] }
+    : baseConfig
   try {
     return new RTCPeerConnection(config)
   } catch (error) {

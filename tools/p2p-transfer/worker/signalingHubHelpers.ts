@@ -1,3 +1,4 @@
+import { WS_AUTH_PROTOCOL_PREFIX, WS_SUBPROTOCOL } from '../src/protocol/signalingTypes.ts'
 import type { PeerSlot } from '../src/protocol/signalingTypes.ts'
 
 export interface RoomRow {
@@ -49,21 +50,32 @@ export interface SocketAttachment {
 
 export const textEncoder = new TextEncoder()
 
+export const SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'x-frame-options': 'DENY',
+}
+
 export function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      ...SECURITY_HEADERS,
     },
   })
 }
 
 export function randomDigits(length: number): string {
-  const bytes = new Uint32Array(length)
-  crypto.getRandomValues(bytes)
+  const limit = 0x100000000 - (0x100000000 % 10)
+  const sample = new Uint32Array(1)
   let out = ''
-  for (let i = 0; i < length; i += 1) out += String(bytes[i]! % 10)
+  while (out.length < length) {
+    crypto.getRandomValues(sample)
+    const value = sample[0]!
+    if (value < limit) out += String(value % 10)
+  }
   return out
 }
 
@@ -82,9 +94,36 @@ export function createWebSocketPair(): [HubWebSocketLike, HubWebSocketLike] {
 
 export function readIp(request: Request): string {
   const cfIp = request.headers.get('cf-connecting-ip')?.trim()
-  if (cfIp) return cfIp
-  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-  return forwarded || '127.0.0.1'
+  return cfIp || '127.0.0.1'
+}
+
+export function createIpHasher(saltHex?: string): (ip: string) => Promise<string> {
+  const saltBytes = saltHex
+    ? Uint8Array.from(saltHex.match(/.{1,2}/g) ?? [], (pair) => Number.parseInt(pair, 16))
+    : crypto.getRandomValues(new Uint8Array(32))
+  let keyPromise: Promise<CryptoKey> | null = null
+  const getKey = () => {
+    if (!keyPromise) {
+      keyPromise = crypto.subtle.importKey('raw', saltBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    }
+    return keyPromise
+  }
+  return async (ip: string): Promise<string> => {
+    const key = await getKey()
+    const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, textEncoder.encode(ip)))
+    return Array.from(signature.subarray(0, 16), (value) => value.toString(16).padStart(2, '0')).join('')
+  }
+}
+
+export function parseWsAuthToken(headerValue: string | null): string | null {
+  if (!headerValue) return null
+  const entries = headerValue.split(',').map((item) => item.trim()).filter(Boolean)
+  if (!entries.includes(WS_SUBPROTOCOL)) return null
+  const authEntry = entries.find((item) => item.startsWith(WS_AUTH_PROTOCOL_PREFIX))
+  if (!authEntry) return null
+  const token = authEntry.slice(WS_AUTH_PROTOCOL_PREFIX.length)
+  if (!/^[0-9a-f]{16,128}$/i.test(token)) return null
+  return token
 }
 
 export function constantTimeEqual(a: string, b: string): boolean {

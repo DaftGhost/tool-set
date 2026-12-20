@@ -61,8 +61,8 @@ describe('P2pTransferApp', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('这是一张回执二维码')
   })
 
-  it('switches to offline mode from ?manualOffer query under StrictMode, cleans URL, and opens/closes unified scanner', async () => {
-    window.history.replaceState({}, '', '/tools/p2p-transfer/?manualOffer=P2P1:sampletoken')
+  it('switches to offline mode from #manualOffer hash fragment under StrictMode, cleans URL, and opens/closes unified scanner', async () => {
+    window.history.replaceState({}, '', '/tools/p2p-transfer/#manualOffer=P2P1:sampletoken')
     render(
       <StrictMode>
         <P2pTransferApp copyText={async () => {}} />
@@ -71,6 +71,7 @@ describe('P2pTransferApp', () => {
 
     expect(screen.getByRole('tab', { name: '离线直连' })).toHaveAttribute('aria-selected', 'true')
     expect(window.location.search).toBe('')
+    expect(window.location.hash).toBe('')
 
     await userEvent.click(screen.getByRole('button', { name: '扫一扫连接' }))
     expect(screen.getByRole('dialog')).toBeInTheDocument()

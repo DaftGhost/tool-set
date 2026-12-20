@@ -45,6 +45,42 @@ test('builds a registered browser tool into the site and writes its catalog entr
     })
     assert.equal(await readFile(path.join(outputDir, 'index.html'), 'utf8'), '<main>Catalog</main>')
     assert.equal(await readFile(path.join(outputDir, 'tools', 'sample-tool', 'index.html'), 'utf8'), '<main>Sample</main>')
+    await assert.rejects(readFile(path.join(outputDir, '_headers')))
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
+test('writes scoped security _headers when p2p-transfer is included in the build', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'tool-set-build-site-'))
+  const toolsDir = path.join(fixtureRoot, 'tools')
+  const catalogDir = path.join(fixtureRoot, 'catalog')
+  const outputDir = path.join(fixtureRoot, 'site')
+  const toolDir = path.join(toolsDir, 'p2p-transfer')
+
+  await mkdir(catalogDir, { recursive: true })
+  await mkdir(toolDir, { recursive: true })
+  await writeFile(path.join(catalogDir, 'index.html'), '<main>Catalog</main>')
+  await writeFile(path.join(toolDir, 'tool.json'), JSON.stringify({
+    schemaVersion: 1,
+    kind: 'browser',
+    category: '传输工具',
+    actionLabel: '开始连接',
+    name: 'P2P Transfer',
+    summary: 'Browser P2P transfer tool.',
+    build: {
+      command: [process.execPath, '-e', "require('node:fs').mkdirSync('dist', { recursive: true }); require('node:fs').writeFileSync('dist/index.html', '<main>P2P</main>')"],
+      outputDirectory: 'dist',
+    },
+  }))
+
+  try {
+    await buildSite({ toolsDir, catalogDir, outputDir })
+    const headers = await readFile(path.join(outputDir, '_headers'), 'utf8')
+    assert.match(headers, /^\/tools\/p2p-transfer\/\*/m)
+    assert.match(headers, /X-Frame-Options: DENY/)
+    assert.match(headers, /frame-ancestors 'none'/)
+    assert.match(headers, /Referrer-Policy: no-referrer/)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }

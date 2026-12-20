@@ -1,6 +1,5 @@
 import {
   createRateLimit,
-  isClientSignalMessage,
   isValidRoomCode,
   joinFailureRateLimit,
   maxActiveRooms,
@@ -11,14 +10,18 @@ import {
   reconnectGraceMs,
   roomMaxLifetimeMs,
   roomWaitTtlMs,
+  sanitizeClientSignalMessage,
+  WS_SUBPROTOCOL,
   wsAuthFailureRateLimit,
   wsMessageRateLimit,
 } from '../src/protocol/signalingTypes.ts'
 import type { PeerSlot, ServerSignalMessage } from '../src/protocol/signalingTypes.ts'
 import {
   constantTimeEqual,
+  createIpHasher,
   createWebSocketPair,
   jsonResponse,
+  parseWsAuthToken,
   randomDigits,
   randomHex,
   readIp,
@@ -33,6 +36,7 @@ export class P2pSignalingHub {
   private readonly now: () => number
   private readonly createPair: () => [HubWebSocketLike, HubWebSocketLike]
   private readonly createUpgradeResponse: (client: HubWebSocketLike) => Response
+  private readonly hashIp: (ip: string) => Promise<string>
   private readonly socketMessageTimes = new WeakMap<HubWebSocketLike, number[]>()
 
   constructor(
@@ -42,13 +46,19 @@ export class P2pSignalingHub {
       now?: () => number
       createPair?: () => [HubWebSocketLike, HubWebSocketLike]
       createUpgradeResponse?: (client: HubWebSocketLike) => Response
+      ipHashSaltHex?: string
     },
   ) {
     this.ctx = ctx
     this.now = options?.now ?? (() => Date.now())
     this.createPair = options?.createPair ?? createWebSocketPair
+    this.hashIp = createIpHasher(options?.ipHashSaltHex)
     this.createUpgradeResponse = options?.createUpgradeResponse
-      ?? ((client) => new Response(null, { status: 101, webSocket: client as unknown as WebSocket }))
+      ?? ((client) => new Response(null, {
+        status: 101,
+        headers: { 'sec-websocket-protocol': WS_SUBPROTOCOL },
+        webSocket: client as unknown as WebSocket,
+      }))
     this.ensureSchema()
     if (typeof WebSocketRequestResponsePair !== 'undefined' && this.ctx.setWebSocketAutoResponse) {
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
@@ -225,7 +235,7 @@ export class P2pSignalingHub {
   private async handleCreateRoom(request: Request): Promise<Response> {
     const now = this.now()
     this.pruneExpired(now)
-    const ip = readIp(request)
+    const ip = await this.hashIp(readIp(request))
 
     if (this.countRateEvents(ip, 'create', createRateLimit.windowMs, now) >= createRateLimit.limit) {
       return jsonResponse({ error: 'RATE_LIMITED', message: '创建配对过于频繁，请稍后再试。' }, 429)
@@ -257,7 +267,7 @@ export class P2pSignalingHub {
   private async handleJoinRoom(request: Request, code: string): Promise<Response> {
     const now = this.now()
     this.pruneExpired(now)
-    const ip = readIp(request)
+    const ip = await this.hashIp(readIp(request))
 
     if (this.countRateEvents(ip, 'join_fail', joinFailureRateLimit.windowMs, now) >= joinFailureRateLimit.limit) {
       return jsonResponse({ error: 'RATE_LIMITED', message: '尝试加入失败次数过多，请 1 分钟后再试。' }, 429)
@@ -298,7 +308,7 @@ export class P2pSignalingHub {
     const matchesA = Boolean(token && constantTimeEqual(token, room.slot_a_token))
     const matchesB = Boolean(token && room.slot_b_token && constantTimeEqual(token, room.slot_b_token))
     if (!matchesA && !matchesB) {
-      this.recordRateEvent(readIp(request), 'ws_auth_fail', now)
+      this.recordRateEvent(await this.hashIp(readIp(request)), 'ws_auth_fail', now)
       return jsonResponse({ error: 'INVALID_TOKEN', message: '配对凭证无效。' }, 403)
     }
     this.closeRoomSockets(code, 'peer-left')
@@ -307,10 +317,10 @@ export class P2pSignalingHub {
     return jsonResponse({ ok: true }, 200)
   }
 
-  private async handleWebSocket(request: Request, url: URL, code: string): Promise<Response> {
+  private async handleWebSocket(request: Request, code: string): Promise<Response> {
     const now = this.now()
     this.pruneExpired(now)
-    const ip = readIp(request)
+    const ip = await this.hashIp(readIp(request))
 
     if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
       return jsonResponse({ error: 'UPGRADE_REQUIRED', message: '需要 WebSocket 连接。' }, 426)
@@ -320,7 +330,7 @@ export class P2pSignalingHub {
       return jsonResponse({ error: 'RATE_LIMITED', message: '鉴权失败次数过多，请稍后再试。' }, 429)
     }
 
-    const token = url.searchParams.get('token') ?? ''
+    const token = parseWsAuthToken(request.headers.get('sec-websocket-protocol'))
     const room = this.getRoom(code)
     if (!room) {
       this.recordRateEvent(ip, 'ws_auth_fail', now)
@@ -398,7 +408,7 @@ export class P2pSignalingHub {
       if (!isValidRoomCode(code)) {
         return jsonResponse({ error: 'INVALID_CODE', message: '配对码格式无效。' }, 400)
       }
-      return this.handleWebSocket(request, url, code)
+      return this.handleWebSocket(request, code)
     }
 
     return jsonResponse({ error: 'NOT_FOUND', message: '接口不存在。' }, 404)
@@ -459,8 +469,9 @@ export class P2pSignalingHub {
       return
     }
 
-    if (!isClientSignalMessage(parsed)) {
-      this.send(ws, { type: 'error', error: 'UNSUPPORTED_SIGNAL', message: '不支持的信令类型。' })
+    const sanitized = sanitizeClientSignalMessage(parsed)
+    if (!sanitized) {
+      this.send(ws, { type: 'error', error: 'UNSUPPORTED_SIGNAL', message: '不支持的信令类型或格式。' })
       return
     }
 
@@ -472,7 +483,7 @@ export class P2pSignalingHub {
       return
     }
 
-    if (parsed.type === 'leave') {
+    if (sanitized.type === 'leave') {
       this.closeRoomSockets(code, 'peer-left')
       this.ctx.storage.sql.exec('DELETE FROM rooms WHERE code = ?', code)
       await this.rescheduleAlarm()
@@ -483,8 +494,8 @@ export class P2pSignalingHub {
     this.broadcastToSlot(code, targetSlot, {
       type: 'signal',
       from: slot,
-      signalType: parsed.type,
-      payload: parsed.payload,
+      signalType: sanitized.type,
+      ...(sanitized.payload !== undefined ? { payload: sanitized.payload } : {}),
     })
   }
 

@@ -1,16 +1,12 @@
 export const MAX_FILE_SIZE_BYTES = 256 * 1024 * 1024
 export const MAX_CHAT_TEXT_BYTES = 256 * 1024
+export const MAX_CONCURRENT_INCOMING_FILES = 16
+export const MAX_TOTAL_INCOMING_BYTES = 512 * 1024 * 1024
+export const MAX_TIMELINE_ITEMS = 500
+export const MAX_TRACKED_CHAT_IDS = 1000
 export const FILE_CHUNK_SIZE = 64 * 1024
 export const FILE_ACK_INTERVAL_BYTES = 1024 * 1024
 export const CHUNK_HEADER_BYTES = 12
-
-const DANGEROUS_MIME_TYPES = new Set([
-  'text/html',
-  'text/javascript',
-  'application/javascript',
-  'application/xhtml+xml',
-  'image/svg+xml',
-])
 
 const textEncoder = new TextEncoder()
 
@@ -66,7 +62,7 @@ export function decodeChunkFrame(data: ArrayBuffer | ArrayBufferView): DecodedCh
 
 export function sanitizeFileName(raw: string): string {
   const stripped = raw
-    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[\u0000-\u001f\u007f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, '')
     .replace(/[/\\]/g, '_')
     .replace(/^\.+/, '')
     .trim()
@@ -74,12 +70,8 @@ export function sanitizeFileName(raw: string): string {
   return stripped.length > 200 ? stripped.slice(0, 200) : stripped
 }
 
-export function safeDownloadMimeType(raw: string): string {
-  const normalized = raw.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  if (!normalized || DANGEROUS_MIME_TYPES.has(normalized)) {
-    return 'application/octet-stream'
-  }
-  return normalized
+export function safeDownloadMimeType(_raw: string): string {
+  return 'application/octet-stream'
 }
 
 function isNonEmptyString(value: unknown): value is string {
