@@ -179,12 +179,44 @@ function readLengthPrefixed(bytes: Uint8Array, cursor: { offset: number }): stri
   return textDecoder.decode(slice)
 }
 
-export function encodeCompactSdp(type: 'offer' | 'answer', sdp: string): string {
+const OFFER_TAG_PATTERN = /^[0-9a-fA-F]{8}$/
+
+export interface DecodedManualPayload {
+  description: RTCSessionDescriptionInit
+  offerTag: string | null
+}
+
+export function extractOfferTag(sdp: string): string | null {
+  const fpHex = extractDtlsFingerprint(sdp)
+  return fpHex ? fpHex.slice(0, 8).toUpperCase() : null
+}
+
+export function stripRemoteCandidates(sdp: string): string {
+  const stripped = sdp.replace(/^a=(?:candidate:.*|end-of-candidates)\r?\n?/gm, '')
+  if (/^a=ice-options:trickle\b/m.test(stripped)) return stripped
+  if (/^a=ice-pwd:[^\r\n]+\r?\n/m.test(stripped)) {
+    return stripped.replace(/^(a=ice-pwd:[^\r\n]+\r?\n)/m, '$1a=ice-options:trickle\r\n')
+  }
+  return stripped
+}
+
+function normalizeOfferTag(raw?: string | null): string | null {
+  if (!raw || !OFFER_TAG_PATTERN.test(raw)) return null
+  return raw.toUpperCase()
+}
+
+export function encodeCompactSdp(
+  type: 'offer' | 'answer',
+  sdp: string,
+  options?: { offerTag?: string | null },
+): string {
+  const offerTag = type === 'answer' ? normalizeOfferTag(options?.offerTag) : null
+  const jsonFallback = () => JSON.stringify(offerTag ? { type, sdp, offerTag } : { type, sdp })
   const fpHex = extractDtlsFingerprint(sdp)
   const ufrag = sdp.match(/^a=ice-ufrag:(\S+)\s*$/m)?.[1]
   const pwd = sdp.match(/^a=ice-pwd:(\S+)\s*$/m)?.[1]
   if (!fpHex || !ufrag || !pwd) {
-    return JSON.stringify({ type, sdp })
+    return jsonFallback()
   }
 
   const setupMatch = sdp.match(/^a=setup:(actpass|active|passive)\s*$/im)?.[1]?.toLowerCase() as SetupRole | undefined
@@ -194,12 +226,15 @@ export function encodeCompactSdp(type: 'offer' | 'answer', sdp: string): string 
   const sctpPort = Number.isInteger(portMatch) && portMatch > 0 && portMatch <= 65535 ? portMatch : 5000
   const candidates = extractCandidates(sdp)
   if (candidates.length === 0) {
-    return JSON.stringify({ type, sdp })
+    return jsonFallback()
   }
 
   try {
     const out: number[] = []
-    const flags = CODEC_VERSION | ((type === 'answer' ? 1 : 0) << 4) | (SETUP_TO_CODE[setup] << 5)
+    const flags = CODEC_VERSION
+      | ((type === 'answer' ? 1 : 0) << 4)
+      | (SETUP_TO_CODE[setup] << 5)
+      | (offerTag ? 0x80 : 0)
     out.push(flags)
     out.push((sctpPort >>> 8) & 0xff, sctpPort & 0xff)
     writeLengthPrefixed(out, mid)
@@ -208,6 +243,12 @@ export function encodeCompactSdp(type: 'offer' | 'answer', sdp: string): string 
 
     for (let i = 0; i < 32; i += 1) {
       out.push(Number.parseInt(fpHex.slice(i * 2, i * 2 + 2), 16))
+    }
+
+    if (offerTag) {
+      for (let i = 0; i < 4; i += 1) {
+        out.push(Number.parseInt(offerTag.slice(i * 2, i * 2 + 2), 16))
+      }
     }
 
     out.push(candidates.length)
@@ -231,7 +272,7 @@ export function encodeCompactSdp(type: 'offer' | 'answer', sdp: string): string 
 
     return `${COMPACT_SDP_PREFIX}${toBase64Url(new Uint8Array(out))}`
   } catch {
-    return JSON.stringify({ type, sdp })
+    return jsonFallback()
   }
 }
 
@@ -265,7 +306,7 @@ function assertSafeSdpToken(value: string, label: string): string {
   return value
 }
 
-function decodeCompactToken(token: string, expectedType: 'offer' | 'answer'): RTCSessionDescriptionInit {
+function decodeCompactToken(token: string, expectedType: 'offer' | 'answer'): DecodedManualPayload {
   const encoded = token.slice(COMPACT_SDP_PREFIX.length).trim()
   let bytes: Uint8Array
   try {
@@ -283,6 +324,10 @@ function decodeCompactToken(token: string, expectedType: 'offer' | 'answer'): RT
   if (role !== expectedType) {
     throw new Error(expectedType === 'offer' ? '这是回执口令，需要邀请口令。' : '这是邀请口令，需要回执口令。')
   }
+  const hasOfferTag = Boolean(flags & 0x80)
+  if (hasOfferTag && role !== 'answer') {
+    throw new Error('紧凑配对码标志位无效。')
+  }
   const setup = CODE_TO_SETUP[(flags >>> 5) & 0x03] ?? (role === 'offer' ? 'actpass' : 'active')
   const sctpPort = ((bytes[cursor.offset++]! << 8) | bytes[cursor.offset++]!) >>> 0
   if (sctpPort < 1 || sctpPort > 65535) throw new Error('紧凑配对码端口无效。')
@@ -293,6 +338,13 @@ function decodeCompactToken(token: string, expectedType: 'offer' | 'answer'): RT
   if (cursor.offset + 32 > bytes.length) throw new Error('紧凑配对码指纹字段损坏。')
   const fpBytes = bytes.slice(cursor.offset, cursor.offset + 32)
   cursor.offset += 32
+
+  let offerTag: string | null = null
+  if (hasOfferTag) {
+    if (cursor.offset + 4 > bytes.length) throw new Error('紧凑配对码配对标记损坏。')
+    offerTag = Array.from(bytes.slice(cursor.offset, cursor.offset + 4), (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase()
+    cursor.offset += 4
+  }
 
   if (cursor.offset >= bytes.length) throw new Error('紧凑配对码候选字段损坏。')
   const candidateCount = bytes[cursor.offset++]!
@@ -358,10 +410,10 @@ function decodeCompactToken(token: string, expectedType: 'offer' | 'answer'): RT
     '',
   ].join('\r\n')
 
-  return { type: role, sdp }
+  return { description: { type: role, sdp }, offerTag }
 }
 
-export function decodeManualPayload(raw: string, expectedType: 'offer' | 'answer'): RTCSessionDescriptionInit {
+export function decodeManualPayloadWithMeta(raw: string, expectedType: 'offer' | 'answer'): DecodedManualPayload {
   const token = extractCompactTokenFromInput(raw)
   if (!token) throw new Error('握手内容为空。')
   if (token.startsWith(COMPACT_SDP_PREFIX)) {
@@ -382,7 +434,14 @@ export function decodeManualPayload(raw: string, expectedType: 'offer' | 'answer
   const sdp = expectedType === 'offer'
     ? record.sdp.replace(/^a=end-of-candidates\r?\n?/gm, '')
     : record.sdp
-  return { type: expectedType, sdp }
+  const offerTag = typeof record.offerTag === 'string' && OFFER_TAG_PATTERN.test(record.offerTag)
+    ? record.offerTag.toUpperCase()
+    : null
+  return { description: { type: expectedType, sdp }, offerTag }
+}
+
+export function decodeManualPayload(raw: string, expectedType: 'offer' | 'answer'): RTCSessionDescriptionInit {
+  return decodeManualPayloadWithMeta(raw, expectedType).description
 }
 
 export type ScannedPayload =

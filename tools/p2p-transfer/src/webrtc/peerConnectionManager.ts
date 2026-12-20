@@ -1,27 +1,33 @@
-import { decodeManualPayload, encodeCompactSdp } from './compactSdp.ts'
+import {
+  decodeManualPayloadWithMeta,
+  encodeCompactSdp,
+  extractOfferTag,
+  stripRemoteCandidates,
+} from './compactSdp.ts'
 import {
   CONNECT_TIMEOUT_MS,
   HEARTBEAT_INTERVAL_MS,
   isWebRtcAvailable,
-  MANUAL_CONNECT_TIMEOUT_MESSAGE,
+  MANUAL_ANSWER_MISMATCH_MESSAGE,
   MANUAL_CONNECT_TIMEOUT_MS,
   MANUAL_GATHER_TIMEOUT_MS,
   MANUAL_WAIT_TIMEOUT_MESSAGE,
   MANUAL_WAIT_TIMEOUT_MS,
   MAX_MISSED_PONGS,
-  NAT_FAIL_MESSAGE,
   RTC_CONFIG,
   waitForIceGathering,
   WEBRTC_UNAVAILABLE_MESSAGE,
 } from './peerConnectionConfig.ts'
 import type { ConnectionPhase, PeerCallbacks } from './peerConnectionConfig.ts'
+import { diagnosePeerFailure } from './peerDiagnostics.ts'
+import type { FailureTrigger } from './peerDiagnostics.ts'
 import { SignalingClient } from './signalingClient.ts'
 import { computeSafetyCode } from './safetyCode.ts'
 import type { PeerSlot, ServerSignalMessage, SignalDescriptionPayload, SignalIcePayload } from '../protocol/signalingTypes.ts'
 
 export {
   isWebRtcAvailable,
-  MANUAL_CONNECT_TIMEOUT_MESSAGE,
+  MANUAL_ANSWER_MISMATCH_MESSAGE,
   MANUAL_WAIT_TIMEOUT_MESSAGE,
   WEBRTC_UNAVAILABLE_MESSAGE,
 }
@@ -47,6 +53,8 @@ export class PeerConnectionManager {
   private missedPongs = 0
   private iceRestartAttempts = 0
   private pendingCandidates: RTCIceCandidateInit[] = []
+  private localManualOfferTag: string | null = null
+  private failureReported = false
 
   private readonly handleOnline = () => {
     if (this.mode !== 'online' || this.disposed) return
@@ -125,12 +133,15 @@ export class PeerConnectionManager {
     const offer = await pc.createOffer()
     await pc.setLocalDescription(offer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
+    const localSdp = pc.localDescription?.sdp ?? ''
+    this.localManualOfferTag = extractOfferTag(localSdp)
     this.callbacks.onPhase('waiting-peer', '等待对方扫码或粘贴应答码')
-    return encodeCompactSdp('offer', pc.localDescription?.sdp ?? '')
+    return encodeCompactSdp('offer', localSdp)
   }
 
   async acceptManualOffer(rawOffer: string): Promise<string> {
-    const parsed = decodeManualPayload(rawOffer, 'offer')
+    const parsed = decodeManualPayloadWithMeta(rawOffer, 'offer')
+    const offerTag = extractOfferTag(parsed.description.sdp ?? '')
     this.cleanupSession()
     this.disposed = false
     this.mode = 'manual'
@@ -140,21 +151,28 @@ export class PeerConnectionManager {
     await this.ensureCertificate()
 
     const pc = this.createPeerConnection()
-    await pc.setRemoteDescription(parsed)
+    const passiveOffer: RTCSessionDescriptionInit = {
+      type: 'offer',
+      sdp: stripRemoteCandidates(parsed.description.sdp ?? ''),
+    }
+    await pc.setRemoteDescription(passiveOffer)
     const answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
-    this.callbacks.onPhase('connecting', '正在等待对方完成配对')
-    this.startConnectTimeout(MANUAL_WAIT_TIMEOUT_MS, MANUAL_WAIT_TIMEOUT_MESSAGE)
-    return encodeCompactSdp('answer', pc.localDescription?.sdp ?? '')
+    this.callbacks.onPhase('connecting', '等待对方扫描回执二维码…')
+    this.startConnectTimeout(MANUAL_WAIT_TIMEOUT_MS, 'wait-timeout')
+    return encodeCompactSdp('answer', pc.localDescription?.sdp ?? '', { offerTag })
   }
 
   async applyManualAnswer(rawAnswer: string): Promise<void> {
-    const parsed = decodeManualPayload(rawAnswer, 'answer')
-    if (!this.pc) throw new Error('请先生成邀请文本。')
-    await this.pc.setRemoteDescription(parsed)
+    const parsed = decodeManualPayloadWithMeta(rawAnswer, 'answer')
+    if (!this.pc) throw new Error('请先生成邀请二维码。')
+    if (parsed.offerTag && this.localManualOfferTag && parsed.offerTag !== this.localManualOfferTag) {
+      throw new Error(MANUAL_ANSWER_MISMATCH_MESSAGE)
+    }
+    await this.pc.setRemoteDescription(parsed.description)
     this.callbacks.onPhase('connecting')
-    this.startConnectTimeout(MANUAL_CONNECT_TIMEOUT_MS, MANUAL_CONNECT_TIMEOUT_MESSAGE)
+    this.startConnectTimeout(MANUAL_CONNECT_TIMEOUT_MS, 'connect-timeout')
     await this.refreshSafetyCode()
   }
 
@@ -200,6 +218,7 @@ export class PeerConnectionManager {
     this.pendingCandidates = []
     this.makingOffer = false
     this.ignoreOffer = false
+    this.failureReported = false
 
     const config: RTCConfiguration = this.sessionCertificate
       ? { ...RTC_CONFIG, certificates: [this.sessionCertificate] }
@@ -236,13 +255,15 @@ export class PeerConnectionManager {
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc || this.disposed) return
       const state = pc.iceConnectionState
-      if (state === 'disconnected' || state === 'failed') {
+      if (state === 'checking' && this.mode === 'manual' && this.slot === 'B' && !this.hasConnectedOnce) {
+        this.callbacks.onPhase('connecting', '对方已扫码，正在建立加密直连…')
+        this.startConnectTimeout(MANUAL_CONNECT_TIMEOUT_MS, 'connect-timeout')
+      } else if (state === 'disconnected' || state === 'failed') {
         if (this.hasConnectedOnce && this.mode === 'online') {
           this.callbacks.onPhase('reconnecting', '网络波动，正在自动尝试恢复直连…')
           this.attemptRecovery()
         } else if (state === 'failed') {
-          this.clearConnectTimeout()
-          this.callbacks.onPhase('failed', this.getInitialFailMessage())
+          void this.reportFailure(pc, 'ice-failed')
         }
       }
     }
@@ -253,8 +274,7 @@ export class PeerConnectionManager {
         this.iceRestartAttempts = 0
         void this.refreshSafetyCode()
       } else if (pc.connectionState === 'failed' && !this.hasConnectedOnce) {
-        this.clearConnectTimeout()
-        this.callbacks.onPhase('failed', this.getInitialFailMessage())
+        void this.reportFailure(pc, 'connection-failed')
       }
     }
 
@@ -274,6 +294,7 @@ export class PeerConnectionManager {
     channel.onopen = () => {
       if (this.channel !== channel || this.disposed) return
       this.clearConnectTimeout()
+      this.failureReported = false
       const isReconnect = this.hasConnectedOnce
       this.hasConnectedOnce = true
       this.iceRestartAttempts = 0
@@ -475,19 +496,30 @@ export class PeerConnectionManager {
     if (!this.disposed) this.callbacks.onSafetyCode(code)
   }
 
-  private getInitialFailMessage(): string {
-    if (this.mode === 'manual' && !this.hasConnectedOnce) {
-      return this.slot === 'B' ? MANUAL_WAIT_TIMEOUT_MESSAGE : MANUAL_CONNECT_TIMEOUT_MESSAGE
-    }
-    return NAT_FAIL_MESSAGE
+  private startConnectTimeout(timeoutMs = CONNECT_TIMEOUT_MS, trigger: FailureTrigger = 'connect-timeout'): void {
+    this.clearConnectTimeout()
+    const targetPc = this.pc
+    this.connectTimer = window.setTimeout(() => {
+      void this.reportFailure(targetPc, trigger)
+    }, timeoutMs)
   }
 
-  private startConnectTimeout(timeoutMs = CONNECT_TIMEOUT_MS, failMessage = NAT_FAIL_MESSAGE): void {
+  private isChannelOpen(): boolean {
+    return this.channel?.readyState === 'open'
+  }
+
+  private async reportFailure(targetPc: RTCPeerConnection | null, trigger: FailureTrigger): Promise<void> {
+    if (this.failureReported || this.disposed || this.isChannelOpen()) return
+    if (targetPc && this.pc !== targetPc) return
+    this.failureReported = true
     this.clearConnectTimeout()
-    this.connectTimer = window.setTimeout(() => {
-      if (this.disposed || this.channel?.readyState === 'open') return
-      this.callbacks.onPhase('failed', failMessage)
-    }, timeoutMs)
+    const detail = await diagnosePeerFailure(targetPc, {
+      mode: this.mode,
+      slot: this.slot,
+      trigger,
+    })
+    if (this.disposed || (targetPc && this.pc !== targetPc) || this.isChannelOpen()) return
+    this.callbacks.onPhase('failed', detail)
   }
 
   private clearConnectTimeout(): void {
@@ -526,6 +558,8 @@ export class PeerConnectionManager {
   private cleanupSession(): void {
     this.clearConnectTimeout()
     this.stopHeartbeat()
+    this.localManualOfferTag = null
+    this.failureReported = false
     window.removeEventListener('online', this.handleOnline)
     document.removeEventListener('visibilitychange', this.handleVisibility)
     if (this.channel) {

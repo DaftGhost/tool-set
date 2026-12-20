@@ -32,8 +32,8 @@ export const MAX_MISSED_PONGS = 2
 export const MANUAL_GATHER_TIMEOUT_MS = 4_000
 
 export const NAT_FAIL_MESSAGE = '当前网络环境限制了点对点直连（未配置中继服务器）。建议切换到同一 Wi-Fi / 局域网或更换网络后重试。'
-export const MANUAL_WAIT_TIMEOUT_MESSAGE = '等待对方扫码超时，请重新发起离线连接。'
-export const MANUAL_CONNECT_TIMEOUT_MESSAGE = '连接建立超时，可能是等待扫码时间过长或当前网络限制了点对点直连。请重新发起离线连接。'
+export const MANUAL_WAIT_TIMEOUT_MESSAGE = '等待对方扫描回执超时（已超过 3 分钟），请重新发起离线连接。'
+export const MANUAL_ANSWER_MISMATCH_MESSAGE = '此回执二维码与当前邀请不匹配，请扫描当前配对生成的回执二维码。'
 export const WEBRTC_UNAVAILABLE_MESSAGE = '当前浏览器的 WebRTC 已被禁用或不受支持（常见原因：防 WebRTC 泄漏/隐私扩展拦截）。请为本站放行或临时关闭相关扩展后重试。'
 
 export function isWebRtcAvailable(): boolean {

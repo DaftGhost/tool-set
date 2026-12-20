@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  MANUAL_CONNECT_TIMEOUT_MESSAGE,
+  MANUAL_ANSWER_MISMATCH_MESSAGE,
   MANUAL_WAIT_TIMEOUT_MESSAGE,
   PeerConnectionManager,
   WEBRTC_UNAVAILABLE_MESSAGE,
@@ -9,6 +9,9 @@ import {
 import type { ConnectionPhase } from './peerConnectionManager.ts'
 import { SignalingClient } from './signalingClient.ts'
 import type { ServerSignalMessage } from '../protocol/signalingTypes.ts'
+
+const FP_A = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0').toUpperCase()).join(':')
+const FP_B = Array.from({ length: 32 }, (_, i) => (255 - i).toString(16).padStart(2, '0').toUpperCase()).join(':')
 
 class MockDataChannel {
   readyState = 'connecting'
@@ -39,6 +42,9 @@ class MockRTCPeerConnection {
   ondatachannel: ((event: { channel: MockDataChannel }) => void) | null = null
   closed = false
   setRemoteCalls: RTCSessionDescriptionInit[] = []
+  statsEntries: Array<Record<string, unknown>> = []
+  offerSdp = 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n'
+  answerSdp = 'v=0\r\no=- 2 1 IN IP4 127.0.0.1\r\n'
 
   constructor() {
     MockRTCPeerConnection.instances.push(this)
@@ -50,10 +56,10 @@ class MockRTCPeerConnection {
     return new MockDataChannel()
   }
   async createOffer() {
-    return { type: 'offer' as const, sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' }
+    return { type: 'offer' as const, sdp: this.offerSdp }
   }
   async createAnswer() {
-    return { type: 'answer' as const, sdp: 'v=0\r\no=- 2 1 IN IP4 127.0.0.1\r\n' }
+    return { type: 'answer' as const, sdp: this.answerSdp }
   }
   async setLocalDescription(desc: RTCSessionDescriptionInit) {
     this.localDescription = desc
@@ -63,6 +69,13 @@ class MockRTCPeerConnection {
     this.remoteDescription = desc
   }
   async addIceCandidate() {}
+  async getStats() {
+    const map = new Map<string, Record<string, unknown>>()
+    for (const [idx, entry] of this.statsEntries.entries()) {
+      map.set(String(idx), entry)
+    }
+    return map as unknown as RTCStatsReport
+  }
   close() {
     this.closed = true
     this.connectionState = 'closed'
@@ -111,7 +124,7 @@ afterEach(() => {
 })
 
 describe('PeerConnectionManager and SignalingClient', () => {
-  it('allows manual answerer to wait past 2 minutes while ICE checks before timing out at 3 minutes', async () => {
+  it('strips remote candidates on manual answerer so it waits passively until 3-minute timeout', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
     const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
@@ -125,12 +138,25 @@ describe('PeerConnectionManager and SignalingClient', () => {
       onPeerOnline: () => {},
     })
 
-    const answerJson = await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
-    expect(JSON.parse(answerJson).type).toBe('answer')
+    const offerSdp = [
+      'v=0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'a=ice-ufrag:abcd',
+      'a=ice-pwd:abcdefghijklmnopqrstuvwx',
+      `a=fingerprint:sha-256 ${FP_A}`,
+      'a=candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host',
+      'a=end-of-candidates',
+      '',
+    ].join('\r\n')
+    const answerJson = await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: offerSdp }))
+    const parsedAnswer = JSON.parse(answerJson) as { type: string; offerTag: string }
+    expect(parsedAnswer.type).toBe('answer')
+    expect(parsedAnswer.offerTag).toBe('00010203')
 
     const pc = MockRTCPeerConnection.instances[0]!
-    pc.iceConnectionState = 'checking'
-    pc.oniceconnectionstatechange?.()
+    expect(pc.setRemoteCalls[0]?.sdp).not.toContain('a=candidate:')
+    expect(pc.setRemoteCalls[0]?.sdp).not.toContain('a=end-of-candidates')
+    expect(pc.setRemoteCalls[0]?.sdp).toContain('a=ice-options:trickle')
 
     await vi.advanceTimersByTimeAsync(120_000)
     expect(events.some((e) => e.phase === 'failed')).toBe(false)
@@ -139,7 +165,40 @@ describe('PeerConnectionManager and SignalingClient', () => {
     expect(events.at(-1)).toEqual({ phase: 'failed', detail: MANUAL_WAIT_TIMEOUT_MESSAGE })
   })
 
-  it('connects manual answerer when data channel opens late without firing wait timeout', async () => {
+  it('switches manual answerer to 30s connect timer once incoming probe triggers checking', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
+    const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
+    const manager = new PeerConnectionManager({
+      onPhase: (phase, detail) => events.push({ phase, detail }),
+      onChannelOpen: () => {},
+      onChannelClose: () => {},
+      onChannelMessage: () => {},
+      onSafetyCode: () => {},
+      onRtt: () => {},
+      onPeerOnline: () => {},
+    })
+
+    await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
+    const pc = MockRTCPeerConnection.instances[0]!
+    pc.statsEntries = [
+      { type: 'local-candidate', address: '192.168.1.2', candidateType: 'host' },
+      { type: 'remote-candidate', address: '192.168.1.9', candidateType: 'host' },
+      { type: 'candidate-pair', state: 'in-progress', requestsSent: 6, responsesReceived: 0 },
+    ]
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(events.some((e) => e.phase === 'failed')).toBe(false)
+
+    pc.iceConnectionState = 'checking'
+    pc.oniceconnectionstatechange?.()
+    expect(events.at(-1)?.detail).toContain('对方已扫码')
+
+    await vi.advanceTimersByTimeAsync(30_001)
+    expect(events.at(-1)?.phase).toBe('failed')
+    expect(events.at(-1)?.detail).toContain('6 次')
+  })
+
+  it('connects manual answerer when data channel opens late after checking starts', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
     const phases: ConnectionPhase[] = []
@@ -155,11 +214,9 @@ describe('PeerConnectionManager and SignalingClient', () => {
 
     await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
     const pc = MockRTCPeerConnection.instances[0]!
+    await vi.advanceTimersByTimeAsync(90_000)
     pc.iceConnectionState = 'checking'
     pc.oniceconnectionstatechange?.()
-
-    await vi.advanceTimersByTimeAsync(90_000)
-    expect(phases).not.toContain('failed')
 
     const channel = new MockDataChannel()
     channel.readyState = 'open'
@@ -171,7 +228,7 @@ describe('PeerConnectionManager and SignalingClient', () => {
     expect(phases).not.toContain('failed')
   })
 
-  it('uses a 30s timeout and manual failure copy on initiator after applyManualAnswer', async () => {
+  it('rejects mismatched manual answer immediately and reports exact getStats diagnostics after 30s', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
     const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
@@ -185,14 +242,46 @@ describe('PeerConnectionManager and SignalingClient', () => {
       onPeerOnline: () => {},
     })
 
+    class OfferMockPc extends MockRTCPeerConnection {
+      override offerSdp = [
+        'v=0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'a=ice-ufrag:abcd',
+        'a=ice-pwd:abcdefghijklmnopqrstuvwx',
+        `a=fingerprint:sha-256 ${FP_A}`,
+        '',
+      ].join('\r\n')
+    }
+    vi.stubGlobal('RTCPeerConnection', OfferMockPc)
+
     await manager.createManualOffer()
-    await manager.applyManualAnswer(JSON.stringify({ type: 'answer', sdp: 'v=0\r\nm=application 9' }))
+    const pc = MockRTCPeerConnection.instances[0]!
+    pc.statsEntries = [
+      { type: 'local-candidate', address: '192.168.1.2', candidateType: 'host' },
+      { type: 'remote-candidate', address: '550e8400-e29b-41d4-a716-446655440000.local', candidateType: 'host' },
+      { type: 'candidate-pair', state: 'failed', requestsSent: 0, responsesReceived: 0 },
+    ]
+
+    const mismatchedAnswer = JSON.stringify({
+      type: 'answer',
+      sdp: `v=0\r\na=fingerprint:sha-256 ${FP_B}\r\n`,
+      offerTag: 'DEADBEEF',
+    })
+    await expect(manager.applyManualAnswer(mismatchedAnswer)).rejects.toThrow(MANUAL_ANSWER_MISMATCH_MESSAGE)
+
+    const matchingAnswer = JSON.stringify({
+      type: 'answer',
+      sdp: `v=0\r\na=fingerprint:sha-256 ${FP_B}\r\n`,
+      offerTag: '00010203',
+    })
+    await manager.applyManualAnswer(matchingAnswer)
 
     await vi.advanceTimersByTimeAsync(15_001)
     expect(events.some((e) => e.phase === 'failed')).toBe(false)
 
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(events.at(-1)).toEqual({ phase: 'failed', detail: MANUAL_CONNECT_TIMEOUT_MESSAGE })
+    expect(events.at(-1)?.phase).toBe('failed')
+    expect(events.at(-1)?.detail).toContain('mDNS')
   })
 
   it('recreates B peer connection on fresh offer and enforces impolite collision handling on A', async () => {
