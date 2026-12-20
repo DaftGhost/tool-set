@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ManualPairingSection } from './ManualPairingSection.tsx'
 import { QrCodeSvg } from './QrCodeSvg.tsx'
 
@@ -14,12 +14,16 @@ interface Props {
   mode: PairingMode
   onModeChange: (mode: PairingMode) => void
   activeRoom: ActiveRoomView | null
+  onlineStatus: 'idle' | 'waiting' | 'connecting' | 'failed'
+  sessionRoomCode: string | null
   linkJoinCode: string
   onClearLinkJoinCode: () => void
   busy: boolean
   waitingMessage: string
   onCreateRoom: () => void
   onCancelRoom: () => void
+  onRoomExpired: () => void
+  onResetOnline: () => void
   onJoinRoom: (code: string) => void
   onCopyText: (text: string, label: string) => void
   manualOffer: string
@@ -47,12 +51,16 @@ export function PairingPanel({
   mode,
   onModeChange,
   activeRoom,
+  onlineStatus,
+  sessionRoomCode,
   linkJoinCode,
   onClearLinkJoinCode,
   busy,
   waitingMessage,
   onCreateRoom,
   onCancelRoom,
+  onRoomExpired,
+  onResetOnline,
   onJoinRoom,
   onCopyText,
   manualOffer,
@@ -66,14 +74,27 @@ export function PairingPanel({
 }: Props) {
   const [joinCode, setJoinCode] = useState('')
   const [now, setNow] = useState(() => Date.now())
+  const expiredRoomCodeRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!activeRoom) return
+    if (!activeRoom) {
+      expiredRoomCodeRef.current = null
+      return
+    }
+    setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [activeRoom])
 
   const remainingMs = activeRoom ? activeRoom.expiresAt - now : 0
+
+  useEffect(() => {
+    if (mode !== 'online' || onlineStatus !== 'waiting' || !activeRoom || remainingMs > 0) return
+    if (expiredRoomCodeRef.current === activeRoom.code) return
+    expiredRoomCodeRef.current = activeRoom.code
+    onRoomExpired()
+  }, [activeRoom, mode, onRoomExpired, onlineStatus, remainingMs])
+
   const cleanJoinCode = joinCode.replace(/\D/g, '').slice(0, 6)
 
   return (
@@ -100,7 +121,55 @@ export function PairingPanel({
       </div>
 
       {mode === 'online' ? (
-        activeRoom ? (
+        onlineStatus === 'failed' ? (
+          <section
+            className="pairing-card grid justify-items-center gap-4 rounded-panel border border-line bg-surface p-panel text-center shadow-panel max-phone:p-5"
+            aria-labelledby="online-failed-heading"
+          >
+            <div>
+              <h2 id="online-failed-heading" className="text-title text-ink">连接未成功</h2>
+              <p className="mt-1.5 text-ui text-muted">请查看上方提示，调整网络后重新发起配对。</p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                className="min-h-control rounded-control border border-primary bg-primary px-4 py-2 text-value font-semibold text-surface transition-colors enabled:hover:border-primary-deep enabled:hover:bg-primary-deep"
+                onClick={onCreateRoom}
+                disabled={busy}
+              >
+                {busy ? '正在创建…' : '重新生成配对码'}
+              </button>
+              <button
+                type="button"
+                className="min-h-control rounded-control border border-line bg-transparent px-4 py-2 text-value font-semibold text-muted transition-colors enabled:hover:border-clay enabled:hover:text-danger"
+                onClick={onResetOnline}
+              >
+                返回重选
+              </button>
+            </div>
+          </section>
+        ) : onlineStatus === 'connecting' ? (
+          <section
+            className="pairing-card grid justify-items-center gap-4 rounded-panel border border-line bg-surface p-panel text-center shadow-panel max-phone:p-5"
+            aria-labelledby="online-connecting-heading"
+          >
+            <div>
+              <h2 id="online-connecting-heading" className="text-title text-ink">正在建立直连…</h2>
+              <p className="mt-1.5 text-ui text-muted">
+                {sessionRoomCode
+                  ? `配对码 ${formatCode(sessionRoomCode)} · 双方已进入配对，正在完成点对点加密握手。`
+                  : '双方已进入配对，正在完成点对点加密握手。'}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="min-h-control rounded-control border border-line bg-transparent px-4 py-2 text-value font-semibold text-muted transition-colors enabled:hover:border-clay enabled:hover:text-danger"
+              onClick={onCancelRoom}
+            >
+              取消连接
+            </button>
+          </section>
+        ) : activeRoom ? (
           <section
             className="pairing-card grid justify-items-center gap-4 rounded-panel border border-line bg-surface p-panel text-center shadow-panel max-phone:p-5"
             aria-labelledby="online-waiting-heading"

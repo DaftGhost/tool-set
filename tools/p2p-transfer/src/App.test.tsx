@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { P2pTransferApp } from './App.tsx'
 import { encodeCompactSdp } from './webrtc/compactSdp.ts'
 
@@ -25,6 +25,7 @@ function sampleAnswerToken(): string {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   window.history.replaceState({}, '', '/')
 })
 
@@ -116,5 +117,39 @@ describe('P2pTransferApp', () => {
     expect(screen.getByText('report.pdf')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '接收' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '拒绝' })).toBeInTheDocument()
+  })
+
+  it('exits the waiting QR card with an expiry alert when the online room countdown expires', async () => {
+    class MockWs {
+      static OPEN = 1
+      static CLOSED = 3
+      readyState = MockWs.OPEN
+      onopen: (() => void) | null = null
+      onmessage: ((event: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: ((event: { code?: number; reason?: string }) => void) | null = null
+      send() {}
+      close() {
+        this.readyState = MockWs.CLOSED
+      }
+    }
+    vi.stubGlobal('RTCPeerConnection', class {})
+    vi.stubGlobal('WebSocket', MockWs)
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        code: '654321',
+        slot: 'A',
+        peerToken: 'tok-expired',
+        expiresAt: Date.now() - 1_000,
+      }),
+    })))
+
+    render(<P2pTransferApp copyText={async () => {}} />)
+    await userEvent.click(screen.getByRole('button', { name: '生成 6 位配对码' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('配对码已过期，请重新生成。')
+    expect(screen.queryByRole('heading', { name: '等待对方加入' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '生成 6 位配对码' })).toBeInTheDocument()
   })
 })

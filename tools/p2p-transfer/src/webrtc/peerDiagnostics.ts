@@ -192,23 +192,62 @@ function hasIpFamilyMismatch(local: CandidateStat[], remote: CandidateStat[]): b
     && !(localFamilies.has('ipv6') && remoteFamilies.has('ipv6'))
 }
 
+function isPublicIpv6(address: string): boolean {
+  if (classifyIpFamily(address) !== 'ipv6') return false
+  return !/^(?:fe80|fc|fd)/i.test(address.trim())
+}
+
+function hasPublicCandidate(list: CandidateStat[]): boolean {
+  return list.some((item) => {
+    if (item.candidateType === 'srflx') return true
+    if (isPublicIpv6(item.address)) return true
+    return classifyIpFamily(item.address) === 'ipv4' && privateIpv4Prefix(item.address) === null
+  })
+}
+
+function buildCrossNetworkMessage(
+  prefix: string,
+  localSummary: string,
+  remoteSummary: string,
+  flags: {
+    localHasSrflx: boolean
+    remoteHasSrflx: boolean
+    localHasPublicIpv6: boolean
+    remoteHasPublicIpv6: boolean
+    remoteHasPublic: boolean
+  },
+): string {
+  if (!flags.remoteHasSrflx && flags.remoteHasPublicIpv6) {
+    return `${prefix}（本机：${localSummary}；对方：${remoteSummary}），对方未获取到公网 IPv4（STUN 无响应），且 IPv6 直连未打通。请检查双方 VPN/代理是否拦截了 UDP 或 IPv6，或切换至同一局域网后重试。`
+  }
+  if (!flags.localHasSrflx && flags.localHasPublicIpv6 && flags.remoteHasPublic) {
+    return `${prefix}（本机：${localSummary}；对方：${remoteSummary}），本机未获取到公网 IPv4（STUN 无响应），且 IPv6 直连未打通。请检查本机 VPN/代理是否拦截了 UDP 或 IPv6，或切换至同一局域网后重试。`
+  }
+  return `${prefix}（本机：${localSummary}；对方：${remoteSummary}），当前网络防火墙、对称型 NAT 或 VPN/代理拦截了点对点 UDP/IPv6 流量（未配置中继服务器）。可尝试关闭或调整代理，或切换至同一局域网后重试。`
+}
+
 function formatCandidateSummary(list: CandidateStat[]): string {
   if (list.length === 0) return '0 个'
   let mdns = 0
   let srflx = 0
-  let hostIpv4 = 0
+  let privateIpv4 = 0
+  let publicIpv4 = 0
   let hostIpv6 = 0
   let other = 0
   for (const item of list) {
     const family = classifyIpFamily(item.address)
     if (item.candidateType === 'srflx') srflx += 1
     else if (family === 'mdns') mdns += 1
-    else if (family === 'ipv4') hostIpv4 += 1
+    else if (family === 'ipv4') {
+      if (privateIpv4Prefix(item.address) !== null) privateIpv4 += 1
+      else publicIpv4 += 1
+    }
     else if (family === 'ipv6') hostIpv6 += 1
     else other += 1
   }
   const parts: string[] = []
-  if (hostIpv4 > 0) parts.push(`${hostIpv4} 个局域网 IPv4`)
+  if (privateIpv4 > 0) parts.push(`${privateIpv4} 个私网 IPv4`)
+  if (publicIpv4 > 0) parts.push(`${publicIpv4} 个公网 IPv4`)
   if (hostIpv6 > 0) parts.push(`${hostIpv6} 个 IPv6`)
   if (mdns > 0) parts.push(`${mdns} 个 .local`)
   if (srflx > 0) parts.push(`${srflx} 个公网 srflx`)
@@ -291,7 +330,19 @@ export async function diagnosePeerFailureDetailed(
   }
 
   const remoteOnlyMdns = allRemote.every((c) => classifyIpFamily(c.address) === 'mdns')
+  const localHasSrflx = allLocal.some((c) => c.candidateType === 'srflx')
   const remoteHasSrflx = allRemote.some((c) => c.candidateType === 'srflx')
+  const localHasPublicIpv6 = allLocal.some((c) => isPublicIpv6(c.address))
+  const remoteHasPublicIpv6 = allRemote.some((c) => isPublicIpv6(c.address))
+  const localHasPublic = hasPublicCandidate(allLocal)
+  const remoteHasPublic = hasPublicCandidate(allRemote)
+  const crossNetworkFlags = {
+    localHasSrflx,
+    remoteHasSrflx,
+    localHasPublicIpv6,
+    remoteHasPublicIpv6,
+    remoteHasPublic,
+  }
   const familyMismatch = hasIpFamilyMismatch(allLocal, allRemote)
   const localHasMdns = allLocal.some((c) => classifyIpFamily(c.address) === 'mdns')
   const localHasPrivateIpv4 = allLocal.some((c) => privateIpv4Prefix(c.address) !== null)
@@ -308,7 +359,7 @@ export async function diagnosePeerFailureDetailed(
       return { message: `已收到对方的局域网 mDNS 地址（${remoteSummary}），但本机未能解析为 IP（本机：${localSummary}）。请检查跨设备 mDNS（UDP 5353）、路由器组播隔离或代理设置。` }
     }
     if (familyMismatch) {
-      return { message: `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），未能形成候选对。请确保两台设备连接到同一 Wi-Fi。` }
+      return { message: `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），未能形成候选对。请检查双方网络的 IPv4/IPv6 支持或代理设置，或切换至同一局域网后重试。` }
     }
     if (localConcealingLan) return resolveLocalMdns()
     return { message: `已收到对方网络地址（${remoteSummary}），但浏览器未能建立任何候选对（本机：${localSummary}）。请检查浏览器 WebRTC 策略或代理设置。` }
@@ -323,10 +374,10 @@ export async function diagnosePeerFailureDetailed(
     if (sharesPrivateSubnet(allLocal, allRemote)) {
       return { message: `双方已在同一局域网，但点对点直连探测均未得到响应（本机：${localSummary}；对方：${remoteSummary}）。请检查是否开启了 VPN/代理（TUN 接管局域网流量）或路由器 AP 隔离。` }
     }
-    if (remoteHasSrflx) {
-      return { message: `点对点直连未能建立（本机：${localSummary}；对方：${remoteSummary}），当前网络防火墙或 NAT 拦截了点对点流量（未配置中继服务器）。请切换到同一局域网后重试。` }
+    if (remoteHasPublic || localHasPublic) {
+      return { message: buildCrossNetworkMessage('跨网直连未能建立', localSummary, remoteSummary, crossNetworkFlags) }
     }
-    return { message: `向对方局域网地址建连失败（本机：${localSummary}；对方：${remoteSummary}），请确认双方在同一局域网（未开启 AP 隔离）且对方未关闭等待页。` }
+    return { message: `向对方内网地址建连失败（本机：${localSummary}；对方：${remoteSummary}），双方未获取到公网地址且不在同一网段。请检查是否开启了 AP 隔离，或确认双方网络可达后重试。` }
   }
 
   if (totalRequestsSent === 0) {
@@ -334,7 +385,7 @@ export async function diagnosePeerFailureDetailed(
       return { message: `对方仅提供了局域网 mDNS 地址（${remoteSummary}）且本机无法解析，探测包未能发出（本机：${localSummary}）。请检查系统防火墙/mDNS 服务或代理设置。` }
     }
     if (familyMismatch) {
-      return { message: `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），探测包未能发出。请确保两台设备连接到同一 Wi-Fi。` }
+      return { message: `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），探测包未能发出。请检查双方网络的 IPv4/IPv6 支持或代理设置，或切换至同一局域网后重试。` }
     }
     if (localConcealingLan) return resolveLocalMdns()
     return { message: `本机未能发出直连探测包（本机：${localSummary}；对方：${remoteSummary}），请检查系统防火墙或代理软件是否拦截了本地 UDP 流量。` }
@@ -345,13 +396,13 @@ export async function diagnosePeerFailureDetailed(
       return { message: `双方已在同一局域网，但向对方发送 ${totalRequestsSent} 次直连探测均无响应（本机：${localSummary}；对方：${remoteSummary}）。请检查是否开启了 VPN/代理（TUN 接管局域网流量）或路由器 AP 隔离。` }
     }
     if (localConcealingLan) return resolveLocalMdns()
-    if (remoteHasSrflx) {
-      return { message: `已向对方发送 ${totalRequestsSent} 次直连探测均无响应（本机：${localSummary}；对方：${remoteSummary}），当前网络防火墙或 NAT 拦截了点对点流量（未配置中继服务器）。请切换到同一局域网后重试。` }
+    if (remoteHasPublic || localHasPublic) {
+      return { message: buildCrossNetworkMessage(`已向对方发送 ${totalRequestsSent} 次直连探测均无响应`, localSummary, remoteSummary, crossNetworkFlags) }
     }
-    return { message: `已向对方局域网地址发送 ${totalRequestsSent} 次探测均无响应（本机：${localSummary}；对方：${remoteSummary}），数据包未能到达对方主机。请确认双方在同一局域网（未开启 AP 隔离）且对方未关闭等待页。` }
+    return { message: `已向对方内网地址发送 ${totalRequestsSent} 次探测均无响应（本机：${localSummary}；对方：${remoteSummary}），双方未获取到公网地址且不在同一网段，数据包未能到达对方主机。请检查是否开启了 AP 隔离或双方是否在同一网段。` }
   }
 
-  return { message: `已收到对方探测响应，但双向直连路径协商失败（本机：${localSummary}；对方：${remoteSummary}，可能被单向防火墙或对称型 NAT 拦截）。请切换到同一局域网后重试。` }
+  return { message: `已收到对方探测响应，但双向直连路径协商失败（本机：${localSummary}；对方：${remoteSummary}，可能被单向防火墙或对称型 NAT 拦截）。可尝试关闭或调整代理（允许 UDP/IPv6），或切换至同一局域网后重试。` }
 }
 
 export async function diagnosePeerFailure(

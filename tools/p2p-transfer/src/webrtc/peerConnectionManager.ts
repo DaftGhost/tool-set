@@ -500,6 +500,10 @@ export class PeerConnectionManager {
       observed: this.candidates.snapshot(),
     })
     if (this.disposed || (targetPc && this.pc !== targetPc) || this.isChannelOpen()) return
+    if (this.mode === 'online' && !this.hasConnectedOnce && this.signaling) {
+      this.signaling.close(false)
+      this.signaling = null
+    }
     this.callbacks.onPhase('failed', diagnosis.message, diagnosis.hint)
   }
 

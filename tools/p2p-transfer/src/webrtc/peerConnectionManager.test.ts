@@ -414,4 +414,31 @@ describe('PeerConnectionManager and SignalingClient', () => {
       await expect(createManager().createManualOffer()).rejects.toThrow(WEBRTC_UNAVAILABLE_MESSAGE)
     }
   })
+
+  it('closes signaling socket without sending leave when initial online connection fails', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
+    vi.stubGlobal('WebSocket', MockWebSocket)
+
+    const phases: ConnectionPhase[] = []
+    const manager = new PeerConnectionManager({
+      onPhase: (phase) => phases.push(phase),
+      onChannelOpen: () => {},
+      onChannelClose: () => {},
+      onChannelMessage: () => {},
+      onSafetyCode: () => {},
+      onRtt: () => {},
+      onPeerOnline: () => {},
+    })
+
+    await manager.startOnline('123456', 'A', 'token-a', true)
+    const ws = MockWebSocket.instances[0]!
+    ws.triggerOpen()
+    ws.triggerMessage({ type: 'welcome', code: '123456', slot: 'A', peerOnline: true, expiresAt: null })
+
+    await vi.advanceTimersByTimeAsync(15_001)
+    expect(phases.at(-1)).toBe('failed')
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED)
+    expect(ws.sent.some((raw) => raw.includes('"type":"leave"'))).toBe(false)
+  })
 })

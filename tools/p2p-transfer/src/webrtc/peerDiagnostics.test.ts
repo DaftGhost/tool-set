@@ -76,7 +76,7 @@ describe('diagnosePeerFailure', () => {
     })
     const missingResult = await diagnosePeerFailure(trulyMissingPc, { mode: 'online', slot: 'A', trigger: 'connect-timeout' })
     expect(missingResult).toContain('确实未收到对方的任何网络候选地址')
-    expect(missingResult).toContain('1 个局域网 IPv4')
+    expect(missingResult).toContain('1 个私网 IPv4')
 
     const resultB = await diagnosePeerFailure(trulyMissingPc, { mode: 'manual', slot: 'B', trigger: 'ice-failed' })
     expect(resultB).toBe(MANUAL_WAIT_TIMEOUT_MESSAGE)
@@ -194,6 +194,75 @@ describe('diagnosePeerFailure', () => {
     const hostResult = await diagnosePeerFailure(hostPc, { mode: 'manual', slot: 'A', trigger: 'connect-timeout' })
     expect(hostResult).toContain('5 次')
     expect(hostResult).toContain('AP 隔离')
+    expect(hostResult).toContain('不在同一网段')
+    expect(hostResult).not.toContain('确认双方在同一局域网')
+  })
+
+  it('reports cross-network STUN/IPv6 failure accurately for 5G+VPN without blaming LAN', async () => {
+    const remoteNoSrflxPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' },
+        { type: 'local-candidate', address: '240e:390:3ca:8941:6d3:742:bd13:624', candidateType: 'host' },
+        { type: 'local-candidate', address: '27.102.134.48', candidateType: 'srflx' },
+        { type: 'remote-candidate', address: '10.18.211.169', candidateType: 'host' },
+        { type: 'remote-candidate', address: '172.19.0.1', candidateType: 'host' },
+        { type: 'remote-candidate', address: '240e:471:c10:5d79:18f2:e6fe:f9d0:3f0d', candidateType: 'host' },
+        { type: 'remote-candidate', address: '240e:573:c10:61cd:18f2:e6fe:f273:b531', candidateType: 'host' },
+        { type: 'remote-candidate', address: '2409:8129:1252:c9db:18f2:71f0:99ef:7cf2', candidateType: 'host' },
+        { type: 'candidate-pair', state: 'failed', requestsSent: 234, responsesReceived: 0 },
+      ],
+    })
+    const remoteNoSrflxResult = await diagnosePeerFailure(remoteNoSrflxPc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+    })
+    expect(remoteNoSrflxResult).toContain('234 次')
+    expect(remoteNoSrflxResult).toContain('2 个私网 IPv4')
+    expect(remoteNoSrflxResult).toContain('STUN 无响应')
+    expect(remoteNoSrflxResult).toContain('IPv6')
+    expect(remoteNoSrflxResult).toContain('VPN/代理')
+    expect(remoteNoSrflxResult).not.toContain('对方局域网地址')
+    expect(remoteNoSrflxResult).not.toContain('确认双方在同一局域网')
+
+    const bothSrflxPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' },
+        { type: 'local-candidate', address: '240e:390:3ca:8941:6d3:742:bd13:624', candidateType: 'host' },
+        { type: 'local-candidate', address: '27.102.134.48', candidateType: 'srflx' },
+        { type: 'remote-candidate', address: '10.18.211.169', candidateType: 'host' },
+        { type: 'remote-candidate', address: '172.19.0.1', candidateType: 'host' },
+        { type: 'remote-candidate', address: '240e:471:c10:5d79:18f2:e6fe:f9d0:3f0d', candidateType: 'host' },
+        { type: 'remote-candidate', address: '14.137.229.61', candidateType: 'srflx' },
+        { type: 'candidate-pair', state: 'failed', requestsSent: 236, responsesReceived: 0 },
+      ],
+    })
+    const bothSrflxResult = await diagnosePeerFailure(bothSrflxPc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+    })
+    expect(bothSrflxResult).toContain('236 次')
+    expect(bothSrflxResult).toContain('VPN/代理')
+    expect(bothSrflxResult).toContain('NAT')
+    expect(bothSrflxResult).toContain('关闭或调整代理')
+
+    const localNoSrflxPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '10.18.211.169', candidateType: 'host' },
+        { type: 'local-candidate', address: '240e:471:c10:5d79:18f2:e6fe:f9d0:3f0d', candidateType: 'host' },
+        { type: 'remote-candidate', address: '192.168.5.14', candidateType: 'host' },
+        { type: 'remote-candidate', address: '27.102.134.48', candidateType: 'srflx' },
+        { type: 'candidate-pair', state: 'failed', requestsSent: 40, responsesReceived: 0 },
+      ],
+    })
+    const localNoSrflxResult = await diagnosePeerFailure(localNoSrflxPc, {
+      mode: 'online',
+      slot: 'B',
+      trigger: 'connect-timeout',
+    })
+    expect(localNoSrflxResult).toContain('本机未获取到公网 IPv4（STUN 无响应）')
+    expect(localNoSrflxResult).toContain('IPv6')
   })
 
   it('reports asymmetric/symmetric NAT when responses were received but negotiation failed', async () => {

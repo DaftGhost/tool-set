@@ -88,6 +88,7 @@ export function P2pTransferApp({
   const peerRef = useRef<PeerConnectionManager | null>(null)
   const transferRef = useRef<TransferController | null>(null)
   const roomCredsRef = useRef<{ code: string; peerToken: string } | null>(null)
+  const hasConnectedRef = useRef(initialPhase === 'connected')
 
   useEffect(() => {
     const controller = new TransferController(
@@ -124,13 +125,16 @@ export function P2pTransferApp({
         setPhaseDetail(detail ?? '')
         if (nextPhase === 'closed') {
           roomCredsRef.current = null
+          hasConnectedRef.current = false
           setActiveRoom(null)
           setSessionRoomCode(null)
           setHasConnectedInSession(false)
           setRttMs(null)
           setSafetyCode(null)
           setFailureHint(null)
+          if (detail) setError(detail)
         } else if (nextPhase === 'connected') {
+          hasConnectedRef.current = true
           setError('')
           setFailureHint(null)
           setActiveRoom(null)
@@ -141,6 +145,10 @@ export function P2pTransferApp({
         } else if (nextPhase === 'failed') {
           setFailureHint(hint ?? null)
           if (detail) setError(detail)
+          if (!hasConnectedRef.current) {
+            setActiveRoom(null)
+            setLinkJoinCode('')
+          }
         }
       },
       onChannelOpen: (isReconnect) => controller.handleChannelOpen(isReconnect),
@@ -207,7 +215,7 @@ export function P2pTransferApp({
   function releasePendingRoom() {
     const creds = roomCredsRef.current
     roomCredsRef.current = null
-    if (creds && !hasConnectedInSession) {
+    if (creds && !hasConnectedRef.current) {
       void cancelRoom(creds.code, creds.peerToken)
     }
   }
@@ -217,6 +225,8 @@ export function P2pTransferApp({
       setError(WEBRTC_UNAVAILABLE_MESSAGE)
       return
     }
+    releasePendingRoom()
+    peerRef.current?.disconnect()
     setBusy(true)
     setError('')
     setFailureHint(null)
@@ -243,6 +253,8 @@ export function P2pTransferApp({
       setError(WEBRTC_UNAVAILABLE_MESSAGE)
       return
     }
+    releasePendingRoom()
+    peerRef.current?.disconnect()
     setBusy(true)
     setError('')
     setFailureHint(null)
@@ -259,10 +271,36 @@ export function P2pTransferApp({
     }
   }
 
+  function handleResetOnline() {
+    releasePendingRoom()
+    peerRef.current?.disconnect()
+    setActiveRoom(null)
+    setSessionRoomCode(null)
+    setLinkJoinCode('')
+    setPhase('idle')
+    setPhaseDetail('')
+    setError('')
+    setFailureHint(null)
+    setNotice('')
+  }
+
+  function handleRoomExpired() {
+    releasePendingRoom()
+    peerRef.current?.disconnect()
+    setActiveRoom(null)
+    setSessionRoomCode(null)
+    setPhase('idle')
+    setPhaseDetail('')
+    setFailureHint(null)
+    setNotice('')
+    setError('配对码已过期，请重新生成。')
+  }
+
   function handleDisconnect() {
     releasePendingRoom()
     peerRef.current?.disconnect()
     transferRef.current?.dispose()
+    hasConnectedRef.current = false
     setHasConnectedInSession(false)
     setLinkJoinCode('')
     setItems([])
@@ -393,6 +431,11 @@ export function P2pTransferApp({
           onGranted={(message) => {
             setFailureHint(null)
             setError('')
+            setPhase('idle')
+            setPhaseDetail('')
+            setActiveRoom(null)
+            setManualOffer('')
+            setManualAnswer('')
             setNotice(message)
           }}
           onError={(message) => setError(message)}
@@ -458,12 +501,16 @@ export function P2pTransferApp({
             setNotice('')
           }}
           activeRoom={activeRoom}
+          onlineStatus={phase === 'failed' ? 'failed' : phase === 'connecting' ? 'connecting' : phase === 'waiting-peer' ? 'waiting' : 'idle'}
+          sessionRoomCode={sessionRoomCode}
           linkJoinCode={linkJoinCode}
           onClearLinkJoinCode={() => setLinkJoinCode('')}
           busy={busy}
           waitingMessage={phase === 'waiting-peer' ? '等待扫描或输入配对码…' : phase === 'connecting' ? '正在建立直连…' : ''}
           onCreateRoom={() => { void handleCreateRoom() }}
           onCancelRoom={handleDisconnect}
+          onRoomExpired={handleRoomExpired}
+          onResetOnline={handleResetOnline}
           onJoinRoom={(code) => { void handleJoinRoom(code) }}
           onCopyText={(text, label) => { void handleCopy(text, label) }}
           manualOffer={manualOffer}
