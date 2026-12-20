@@ -2,6 +2,7 @@ export const apiPrefix = '/tools/p2p-transfer/api'
 export const maxActiveRooms = 10
 export const maxConnectionsPerIp = 6
 export const roomWaitTtlMs = 5 * 60 * 1000
+export const roomMaxLifetimeMs = 4 * 60 * 60 * 1000
 export const reconnectGraceMs = 60 * 1000
 export const rateEventRetentionMs = 5 * 60 * 1000
 export const maxSignalMessageBytes = 32 * 1024
@@ -9,6 +10,8 @@ export const hubInstanceName = 'global-signaling-hub'
 
 export const createRateLimit = { limit: 5, windowMs: 60_000 } as const
 export const joinFailureRateLimit = { limit: 10, windowMs: 60_000 } as const
+export const wsAuthFailureRateLimit = { limit: 15, windowMs: 60_000 } as const
+export const wsMessageRateLimit = { limit: 60, disconnectLimit: 120, windowMs: 10_000 } as const
 
 export const allowedSignalTypes = new Set([
   'offer',
@@ -25,6 +28,7 @@ export type SignalMessageType = 'offer' | 'answer' | 'ice' | 'renegotiate' | 'le
 export interface SignalDescriptionPayload {
   type: 'offer' | 'answer'
   sdp: string
+  fresh?: boolean
 }
 
 export interface SignalIcePayload {

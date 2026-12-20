@@ -9,101 +9,31 @@ import {
   peerSlotOther,
   rateEventRetentionMs,
   reconnectGraceMs,
+  roomMaxLifetimeMs,
   roomWaitTtlMs,
+  wsAuthFailureRateLimit,
+  wsMessageRateLimit,
 } from '../src/protocol/signalingTypes.ts'
 import type { PeerSlot, ServerSignalMessage } from '../src/protocol/signalingTypes.ts'
+import {
+  constantTimeEqual,
+  createWebSocketPair,
+  jsonResponse,
+  randomDigits,
+  randomHex,
+  readIp,
+  textEncoder,
+} from './signalingHubHelpers.ts'
+import type { HubStateLike, HubWebSocketLike, RoomRow, SocketAttachment } from './signalingHubHelpers.ts'
 
-interface RoomRow {
-  code: string
-  created_at: number
-  expires_at: number | null
-  slot_a_token: string
-  slot_b_token: string | null
-  slot_a_ip: string
-  slot_b_ip: string | null
-  slot_a_connected: number
-  slot_b_connected: number
-  grace_until: number | null
-}
-
-interface SqlCursorLike<T = Record<string, unknown>> {
-  toArray(): T[]
-}
-
-interface SqlStorageLike {
-  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlCursorLike<T>
-}
-
-interface HubStorageLike {
-  sql: SqlStorageLike
-  setAlarm(scheduledTime: number): Promise<void>
-  deleteAlarm(): Promise<void>
-}
-
-interface HubWebSocketLike {
-  send(data: string): void
-  close(code?: number, reason?: string): void
-  serializeAttachment?(attachment: unknown): void
-  deserializeAttachment?(): unknown
-}
-
-export interface HubStateLike {
-  storage: HubStorageLike
-  acceptWebSocket(ws: HubWebSocketLike, tags?: string[]): void
-  getWebSockets(tag?: string): HubWebSocketLike[]
-  setWebSocketAutoResponse?(pair: unknown): void
-}
-
-interface SocketAttachment {
-  code: string
-  slot: PeerSlot
-}
-
-const textEncoder = new TextEncoder()
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    },
-  })
-}
-
-function randomDigits(length: number): string {
-  const bytes = new Uint32Array(length)
-  crypto.getRandomValues(bytes)
-  let out = ''
-  for (let i = 0; i < length; i += 1) out += String(bytes[i]! % 10)
-  return out
-}
-
-function randomHex(byteLength: number): string {
-  const bytes = new Uint8Array(byteLength)
-  crypto.getRandomValues(bytes)
-  return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
-}
-
-function createWebSocketPair(): [HubWebSocketLike, HubWebSocketLike] {
-  const pairCtor = (globalThis as { WebSocketPair?: new () => { 0: WebSocket; 1: WebSocket } }).WebSocketPair
-  if (!pairCtor) throw new Error('WebSocketPair is unavailable in this runtime')
-  const pair = new pairCtor()
-  return [pair[0], pair[1]]
-}
-
-function readIp(request: Request): string {
-  const cfIp = request.headers.get('cf-connecting-ip')?.trim()
-  if (cfIp) return cfIp
-  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-  return forwarded || '127.0.0.1'
-}
+export type { HubStateLike }
 
 export class P2pSignalingHub {
   private readonly ctx: HubStateLike
   private readonly now: () => number
   private readonly createPair: () => [HubWebSocketLike, HubWebSocketLike]
   private readonly createUpgradeResponse: (client: HubWebSocketLike) => Response
+  private readonly socketMessageTimes = new WeakMap<HubWebSocketLike, number[]>()
 
   constructor(
     ctx: HubStateLike,
@@ -137,9 +67,15 @@ export class P2pSignalingHub {
         slot_b_ip TEXT,
         slot_a_connected INTEGER NOT NULL DEFAULT 0,
         slot_b_connected INTEGER NOT NULL DEFAULT 0,
-        grace_until INTEGER
+        grace_until INTEGER,
+        max_expires_at INTEGER
       )
     `)
+    try {
+      this.ctx.storage.sql.exec('ALTER TABLE rooms ADD COLUMN max_expires_at INTEGER')
+    } catch {
+      // Column already exists on fresh or migrated databases.
+    }
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS rate_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,6 +148,15 @@ export class P2pSignalingHub {
       this.ctx.storage.sql.exec('DELETE FROM rooms WHERE code = ?', row.code)
     }
 
+    const expiredLifetime = this.ctx.storage.sql.exec<{ code: string }>(
+      'SELECT code FROM rooms WHERE max_expires_at IS NOT NULL AND max_expires_at <= ?',
+      now,
+    ).toArray()
+    for (const row of expiredLifetime) {
+      this.closeRoomSockets(row.code, 'expired')
+      this.ctx.storage.sql.exec('DELETE FROM rooms WHERE code = ?', row.code)
+    }
+
     this.ctx.storage.sql.exec(
       'DELETE FROM rate_events WHERE created_at <= ?',
       now - rateEventRetentionMs,
@@ -224,6 +169,8 @@ export class P2pSignalingHub {
         SELECT expires_at AS deadline FROM rooms WHERE slot_b_token IS NULL AND expires_at IS NOT NULL
         UNION ALL
         SELECT grace_until AS deadline FROM rooms WHERE grace_until IS NOT NULL
+        UNION ALL
+        SELECT max_expires_at AS deadline FROM rooms WHERE max_expires_at IS NOT NULL
       )
     `).toArray()
     const nextDeadline = rows[0]?.next_deadline ?? null
@@ -296,10 +243,11 @@ export class P2pSignalingHub {
     const code = this.generateUniqueCode()
     const peerToken = randomHex(16)
     const expiresAt = now + roomWaitTtlMs
+    const maxExpiresAt = now + roomMaxLifetimeMs
     this.ctx.storage.sql.exec(`
-      INSERT INTO rooms (code, created_at, expires_at, slot_a_token, slot_a_ip, slot_a_connected, slot_b_connected)
-      VALUES (?, ?, ?, ?, ?, 0, 0)
-    `, code, now, expiresAt, peerToken, ip)
+      INSERT INTO rooms (code, created_at, expires_at, slot_a_token, slot_a_ip, slot_a_connected, slot_b_connected, max_expires_at)
+      VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+    `, code, now, expiresAt, peerToken, ip, maxExpiresAt)
     this.recordRateEvent(ip, 'create', now)
     await this.rescheduleAlarm()
 
@@ -341,24 +289,49 @@ export class P2pSignalingHub {
     return jsonResponse({ code, slot: 'B', peerToken }, 200)
   }
 
+  private async handleDeleteRoom(request: Request, code: string): Promise<Response> {
+    const now = this.now()
+    this.pruneExpired(now)
+    const room = this.getRoom(code)
+    if (!room) return jsonResponse({ ok: true }, 200)
+    const token = request.headers.get('x-peer-token')?.trim() ?? ''
+    const matchesA = Boolean(token && constantTimeEqual(token, room.slot_a_token))
+    const matchesB = Boolean(token && room.slot_b_token && constantTimeEqual(token, room.slot_b_token))
+    if (!matchesA && !matchesB) {
+      this.recordRateEvent(readIp(request), 'ws_auth_fail', now)
+      return jsonResponse({ error: 'INVALID_TOKEN', message: '配对凭证无效。' }, 403)
+    }
+    this.closeRoomSockets(code, 'peer-left')
+    this.ctx.storage.sql.exec('DELETE FROM rooms WHERE code = ?', code)
+    await this.rescheduleAlarm()
+    return jsonResponse({ ok: true }, 200)
+  }
+
   private async handleWebSocket(request: Request, url: URL, code: string): Promise<Response> {
     const now = this.now()
     this.pruneExpired(now)
+    const ip = readIp(request)
 
     if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
       return jsonResponse({ error: 'UPGRADE_REQUIRED', message: '需要 WebSocket 连接。' }, 426)
     }
 
+    if (this.countRateEvents(ip, 'ws_auth_fail', wsAuthFailureRateLimit.windowMs, now) >= wsAuthFailureRateLimit.limit) {
+      return jsonResponse({ error: 'RATE_LIMITED', message: '鉴权失败次数过多，请稍后再试。' }, 429)
+    }
+
     const token = url.searchParams.get('token') ?? ''
     const room = this.getRoom(code)
     if (!room) {
+      this.recordRateEvent(ip, 'ws_auth_fail', now)
       return jsonResponse({ error: 'ROOM_NOT_FOUND', message: '配对房间不存在或已过期。' }, 404)
     }
 
     let slot: PeerSlot | null = null
-    if (token && token === room.slot_a_token) slot = 'A'
-    else if (token && room.slot_b_token && token === room.slot_b_token) slot = 'B'
+    if (token && constantTimeEqual(token, room.slot_a_token)) slot = 'A'
+    else if (token && room.slot_b_token && constantTimeEqual(token, room.slot_b_token)) slot = 'B'
     if (!slot) {
+      this.recordRateEvent(ip, 'ws_auth_fail', now)
       return jsonResponse({ error: 'INVALID_TOKEN', message: '配对凭证无效。' }, 403)
     }
 
@@ -410,6 +383,15 @@ export class P2pSignalingHub {
       return this.handleJoinRoom(request, code)
     }
 
+    const roomMatch = pathname.match(/^\/rooms\/([^/]+)$/)
+    if (request.method === 'DELETE' && roomMatch) {
+      const code = roomMatch[1]!
+      if (!isValidRoomCode(code)) {
+        return jsonResponse({ error: 'INVALID_CODE', message: '配对码格式无效。' }, 400)
+      }
+      return this.handleDeleteRoom(request, code)
+    }
+
     const wsMatch = pathname.match(/^\/rooms\/([^/]+)\/ws$/)
     if (request.method === 'GET' && wsMatch) {
       const code = wsMatch[1]!
@@ -430,9 +412,35 @@ export class P2pSignalingHub {
     return { code: record.code, slot: record.slot }
   }
 
+  private checkSocketRateLimit(ws: HubWebSocketLike): 'ok' | 'limit' | 'disconnect' {
+    const now = this.now()
+    const cutoff = now - wsMessageRateLimit.windowMs
+    const recent = (this.socketMessageTimes.get(ws) ?? []).filter((ts) => ts > cutoff)
+    recent.push(now)
+    this.socketMessageTimes.set(ws, recent)
+    if (recent.length > wsMessageRateLimit.disconnectLimit) return 'disconnect'
+    if (recent.length > wsMessageRateLimit.limit) return 'limit'
+    return 'ok'
+  }
+
   async webSocketMessage(ws: HubWebSocketLike, message: string | ArrayBuffer): Promise<void> {
     const attachment = this.resolveAttachment(ws)
     if (!attachment) return
+
+    const rateStatus = this.checkSocketRateLimit(ws)
+    if (rateStatus === 'disconnect') {
+      this.send(ws, { type: 'error', error: 'RATE_LIMITED', message: '信令消息过于频繁，连接已断开。' })
+      try {
+        ws.close(1008, 'rate-limit')
+      } catch {
+        // Ignore already-closed sockets.
+      }
+      return
+    }
+    if (rateStatus === 'limit') {
+      this.send(ws, { type: 'error', error: 'RATE_LIMITED', message: '信令消息过于频繁，请稍后再试。' })
+      return
+    }
 
     if (typeof message !== 'string') {
       this.send(ws, { type: 'error', error: 'INVALID_MESSAGE', message: '仅支持文本信令消息。' })

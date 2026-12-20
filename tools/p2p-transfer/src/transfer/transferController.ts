@@ -5,8 +5,13 @@ import {
   FILE_CHUNK_SIZE,
   MAX_FILE_SIZE_BYTES,
   parseControlMessage,
+  safeDownloadMimeType,
+  sanitizeFileName,
 } from '../protocol/channelProtocol.ts'
 import type { ControlMessage } from '../protocol/channelProtocol.ts'
+import { formatBytes, WakeLockManager } from './transferHelpers.ts'
+
+export { formatBytes }
 
 export type FileTransferStatus =
   | 'awaiting-accept'
@@ -80,16 +85,6 @@ interface IncomingFileState {
   lastSampleBytes: number
 }
 
-interface WakeLockSentinelLike {
-  release(): Promise<void>
-}
-
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(bytes >= 100 * 1024 * 1024 ? 1 : 2)} MB`
-}
-
 export class TransferController {
   private readonly transport: TransferTransport
   private readonly onChange: (items: TimelineItem[]) => void
@@ -102,7 +97,7 @@ export class TransferController {
   private readonly pendingChats = new Map<string, ControlMessage & { type: 'chat' }>()
   private nextTransferTag = 1
   private channelOpen = false
-  private wakeLock: WakeLockSentinelLike | null = null
+  private readonly wakeLock = new WakeLockManager()
 
   constructor(
     transport: TransferTransport,
@@ -155,7 +150,7 @@ export class TransferController {
     this.channelOpen = false
     for (const state of this.outgoingFiles.values()) {
       if (state.sending) state.sending = false
-      if (!state.cancelled && state.offset < state.file.size) {
+      if (!state.cancelled && state.ackedBytes < state.file.size) {
         this.updateFileItem(state.fileId, (item) =>
           item.status === 'transferring'
             ? { ...item, status: 'paused-reconnecting', speedBytesPerSec: 0 }
@@ -339,7 +334,11 @@ export class TransferController {
       }
       case 'file-ack': {
         const out = this.outgoingFiles.get(message.fileId)
-        if (out && message.receivedBytes > out.ackedBytes) out.ackedBytes = message.receivedBytes
+        if (!out) return
+        if (message.receivedBytes > out.ackedBytes) out.ackedBytes = Math.min(message.receivedBytes, out.file.size)
+        if (out.ackedBytes >= out.file.size && !out.cancelled) {
+          this.finalizeOutgoingFile(message.fileId, out.file.size)
+        }
         return
       }
       case 'file-complete':
@@ -351,7 +350,10 @@ export class TransferController {
       case 'sync-state':
         for (const entry of message.receiving) {
           const out = this.outgoingFiles.get(entry.fileId)
-          if (out && !out.cancelled && entry.receivedBytes < out.file.size) {
+          if (!out || out.cancelled) continue
+          if (entry.receivedBytes >= out.file.size) {
+            this.finalizeOutgoingFile(entry.fileId, out.file.size)
+          } else {
             this.startSending(entry.fileId, entry.receivedBytes)
           }
         }
@@ -366,12 +368,14 @@ export class TransferController {
       return
     }
     if (this.incomingFiles.has(message.fileId)) return
+    const safeName = sanitizeFileName(message.name)
+    const safeMime = safeDownloadMimeType(message.mimeType)
     const state: IncomingFileState = {
       fileId: message.fileId,
       transferTag: message.transferTag,
-      name: message.name,
+      name: safeName,
       size: message.size,
-      mimeType: message.mimeType || 'application/octet-stream',
+      mimeType: safeMime,
       chunks: [],
       receivedBytes: 0,
       lastAckBytes: 0,
@@ -388,9 +392,9 @@ export class TransferController {
         kind: 'file',
         fileId: message.fileId,
         direction: 'peer',
-        name: message.name,
+        name: safeName,
         size: message.size,
-        mimeType: state.mimeType,
+        mimeType: safeMime,
         sentAt: message.sentAt,
         status: 'pending-approval',
         transferredBytes: 0,
@@ -472,13 +476,9 @@ export class TransferController {
       if (state.offset === state.file.size && !state.cancelled && this.channelOpen) {
         state.sending = false
         this.sendControl({ type: 'file-complete', fileId: state.fileId, totalBytes: state.file.size })
-        this.outgoingFiles.delete(state.fileId)
-        this.updateFileItem(state.fileId, (item) => ({
-          ...item,
-          status: 'completed',
-          transferredBytes: state.file.size,
-          speedBytesPerSec: 0,
-        }))
+        if (state.ackedBytes >= state.file.size) {
+          this.finalizeOutgoingFile(state.fileId, state.file.size)
+        }
       }
     } catch {
       state.sending = false
@@ -537,6 +537,20 @@ export class TransferController {
     if (state.receivedBytes === state.size) this.finalizeIncomingFile(fileId)
   }
 
+  private finalizeOutgoingFile(fileId: string, totalBytes: number): void {
+    const out = this.outgoingFiles.get(fileId)
+    if (!out) return
+    out.sending = false
+    out.ackedBytes = totalBytes
+    this.outgoingFiles.delete(fileId)
+    this.updateFileItem(fileId, (item) => ({
+      ...item,
+      status: 'completed',
+      transferredBytes: totalBytes,
+      speedBytesPerSec: 0,
+    }))
+  }
+
   private finalizeIncomingFile(fileId: string): void {
     const state = this.incomingFiles.get(fileId)
     if (!state || state.cancelled || state.receivedBytes !== state.size) return
@@ -559,20 +573,8 @@ export class TransferController {
       || [...this.incomingFiles.values()].some((state) => state.accepted && state.receivedBytes < state.size)
   }
 
-  private async syncWakeLock(): Promise<void> {
-    const needsLock = this.hasActiveTransfers()
-    const wakeLockApi = (globalThis.navigator as { wakeLock?: { request(type: 'screen'): Promise<WakeLockSentinelLike> } } | undefined)?.wakeLock
-    if (needsLock && !this.wakeLock && wakeLockApi) {
-      try {
-        this.wakeLock = await wakeLockApi.request('screen')
-      } catch {
-        // Wake lock is optional best-effort.
-      }
-    } else if (!needsLock && this.wakeLock) {
-      const lock = this.wakeLock
-      this.wakeLock = null
-      await lock.release().catch(() => {})
-    }
+  private syncWakeLock(): Promise<void> {
+    return this.wakeLock.sync(this.hasActiveTransfers())
   }
 
   dispose(): void {

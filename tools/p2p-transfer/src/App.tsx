@@ -10,7 +10,7 @@ import { TransferController } from './transfer/transferController.ts'
 import type { TimelineItem } from './transfer/transferController.ts'
 import { PeerConnectionManager } from './webrtc/peerConnectionManager.ts'
 import type { ConnectionPhase } from './webrtc/peerConnectionManager.ts'
-import { createRoom, joinRoom, SignalingRequestError } from './webrtc/signalingClient.ts'
+import { cancelRoom, createRoom, joinRoom, SignalingRequestError } from './webrtc/signalingClient.ts'
 
 const clipboard = new BrowserClipboard()
 
@@ -49,6 +49,7 @@ export function P2pTransferApp({
   const [error, setError] = useState('')
   const [activeRoom, setActiveRoom] = useState<ActiveRoomView | null>(null)
   const [sessionRoomCode, setSessionRoomCode] = useState<string | null>(null)
+  const [hasConnectedInSession, setHasConnectedInSession] = useState(initialPhase === 'connected')
   const [rttMs, setRttMs] = useState<number | null>(null)
   const [safetyCode, setSafetyCode] = useState<string | null>(initialSafetyCode)
   const [items, setItems] = useState<TimelineItem[]>(initialItems)
@@ -59,6 +60,7 @@ export function P2pTransferApp({
 
   const peerRef = useRef<PeerConnectionManager | null>(null)
   const transferRef = useRef<TransferController | null>(null)
+  const roomCredsRef = useRef<{ code: string; peerToken: string } | null>(null)
 
   useEffect(() => {
     const controller = new TransferController(
@@ -73,11 +75,15 @@ export function P2pTransferApp({
             return
           }
           channel.bufferedAmountLowThreshold = threshold
-          const onLow = () => {
-            channel.removeEventListener('bufferedamountlow', onLow)
+          const finish = () => {
+            channel.removeEventListener('bufferedamountlow', finish)
+            channel.removeEventListener('close', finish)
+            channel.removeEventListener('error', finish)
             resolve()
           }
-          channel.addEventListener('bufferedamountlow', onLow)
+          channel.addEventListener('bufferedamountlow', finish)
+          channel.addEventListener('close', finish)
+          channel.addEventListener('error', finish)
         }),
         onPong: (sentTs) => peerRef.current?.notifyPong(sentTs),
       },
@@ -90,13 +96,16 @@ export function P2pTransferApp({
         setPhase(nextPhase)
         setPhaseDetail(detail ?? '')
         if (nextPhase === 'closed') {
+          roomCredsRef.current = null
           setActiveRoom(null)
           setSessionRoomCode(null)
+          setHasConnectedInSession(false)
           setRttMs(null)
           setSafetyCode(null)
         } else if (nextPhase === 'connected') {
           setError('')
           setActiveRoom(null)
+          setHasConnectedInSession(true)
         } else if (nextPhase === 'failed' && detail) {
           setError(detail)
         }
@@ -138,6 +147,7 @@ export function P2pTransferApp({
     setNotice('')
     try {
       const created = await createRoom()
+      roomCredsRef.current = { code: created.code, peerToken: created.peerToken }
       setActiveRoom({
         code: created.code,
         shareUrl: buildShareUrl(created.code),
@@ -158,6 +168,7 @@ export function P2pTransferApp({
     setNotice('')
     try {
       const joined = await joinRoom(code)
+      roomCredsRef.current = { code: joined.code, peerToken: joined.peerToken }
       setSessionRoomCode(joined.code)
       await peerRef.current?.startOnline(joined.code, joined.slot, joined.peerToken, true)
     } catch (failure) {
@@ -168,8 +179,14 @@ export function P2pTransferApp({
   }
 
   function handleDisconnect() {
+    const creds = roomCredsRef.current
+    roomCredsRef.current = null
     peerRef.current?.disconnect()
+    if (creds && !hasConnectedInSession) {
+      void cancelRoom(creds.code, creds.peerToken)
+    }
     transferRef.current?.dispose()
+    setHasConnectedInSession(false)
     setItems([])
     setManualOffer('')
     setManualAnswer('')
@@ -220,7 +237,7 @@ export function P2pTransferApp({
     }
   }
 
-  const inSession = phase === 'connected' || phase === 'reconnecting' || phase === 'failed' || (phase === 'connecting' && items.length > 0)
+  const inSession = hasConnectedInSession || items.length > 0
 
   return (
     <main className="mx-auto w-full max-w-page px-gutter pt-gutter pb-panel max-phone:px-gutter-phone max-phone:pt-5 max-phone:pb-5">

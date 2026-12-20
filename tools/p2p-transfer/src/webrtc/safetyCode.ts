@@ -1,7 +1,7 @@
 const SAFE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 
 export function extractDtlsFingerprint(sdp: string): string | null {
-  const match = sdp.match(/^a=fingerprint:sha-256\s+([0-9A-Fa-f:]+)\s*$/m)
+  const match = sdp.match(/^a=fingerprint:sha-256\s+([0-9A-Fa-f:]+)\s*$/im)
   if (!match) return null
   const normalized = match[1]!.replaceAll(':', '').toUpperCase()
   return /^[0-9A-F]{64}$/.test(normalized) ? normalized : null

@@ -210,4 +210,53 @@ describe('TransferController', () => {
     await flush(30)
     expect(pair.getBinarySentByA()).toBeGreaterThan(0)
   })
+
+  it('keeps sender uncompleted until final file-ack and resumes a dropped tail chunk', async () => {
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:tail-url', revokeObjectURL: () => {} })
+    try {
+      const pair = createLinkedPair()
+      pair.openChannel(false)
+      const data = new Uint8Array(FILE_CHUNK_SIZE).fill(9)
+      const file = new File([data], 'tail.bin', { type: 'application/octet-stream' })
+
+      pair.controllerA.queueFile(file)
+      await flush()
+      const offerItem = pair.controllerB.getItems()[0] as FileTimelineItem
+
+      // Accept the file, then drop the single chunk in flight before closing channel.
+      pair.failNextBinary(1)
+      pair.controllerB.acceptFile(offerItem.fileId)
+      await flush(10)
+      pair.closeChannel()
+      await flush()
+
+      expect((pair.controllerA.getItems()[0] as FileTimelineItem).status).not.toBe('completed')
+      expect((pair.controllerB.getItems()[0] as FileTimelineItem).transferredBytes).toBe(0)
+
+      // Reconnect: receiver sends sync-state with receivedBytes: 0, sender retransmits tail chunk and completes on final ack.
+      pair.openChannel(true)
+      await flush(40)
+      expect((pair.controllerA.getItems()[0] as FileTimelineItem).status).toBe('completed')
+      expect((pair.controllerB.getItems()[0] as FileTimelineItem).status).toBe('completed')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('ignores malformed file-offer with non-numeric size', async () => {
+    const pair = createLinkedPair()
+    pair.openChannel(false)
+    pair.controllerB.handleMessage(JSON.stringify({
+      type: 'file-offer',
+      fileId: 'bad',
+      transferTag: 1,
+      name: 'x.bin',
+      size: '999999999999',
+      mimeType: 'application/octet-stream',
+      chunkSize: FILE_CHUNK_SIZE,
+      sentAt: Date.now(),
+    }))
+    await flush()
+    expect(pair.controllerB.getItems()).toHaveLength(0)
+  })
 })

@@ -63,6 +63,7 @@ export class PeerConnectionManager {
   private disposed = false
   private makingOffer = false
   private ignoreOffer = false
+  private suppressNegotiationNeeded = false
   private peerOnline = false
   private connectTimer: number | null = null
   private heartbeatTimer: number | null = null
@@ -165,7 +166,6 @@ export class PeerConnectionManager {
     await pc.setLocalDescription(answer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
     this.callbacks.onPhase('connecting', '正在等待对方完成配对')
-    this.startConnectTimeout()
     return JSON.stringify({ type: 'answer', sdp: pc.localDescription?.sdp ?? '' })
   }
 
@@ -249,8 +249,8 @@ export class PeerConnectionManager {
     }
 
     pc.onnegotiationneeded = () => {
-      if (this.mode !== 'online' || !this.peerOnline) return
-      void this.sendOffer(false)
+      if (this.mode !== 'online' || !this.peerOnline || this.suppressNegotiationNeeded) return
+      void this.sendOffer(false, false)
     }
 
     pc.ondatachannel = (event) => {
@@ -260,7 +260,9 @@ export class PeerConnectionManager {
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc || this.disposed) return
       const state = pc.iceConnectionState
-      if (state === 'disconnected' || state === 'failed') {
+      if (state === 'checking' && this.mode === 'manual' && !this.hasConnectedOnce) {
+        this.startConnectTimeout()
+      } else if (state === 'disconnected' || state === 'failed') {
         if (this.hasConnectedOnce && this.mode === 'online') {
           this.callbacks.onPhase('reconnecting', '网络波动，正在自动尝试恢复直连…')
           this.attemptRecovery()
@@ -378,7 +380,7 @@ export class PeerConnectionManager {
     }
   }
 
-  private async sendOffer(iceRestart: boolean): Promise<void> {
+  private async sendOffer(iceRestart: boolean, fresh: boolean): Promise<void> {
     if (!this.pc || this.makingOffer || !this.signaling) return
     try {
       this.makingOffer = true
@@ -387,7 +389,11 @@ export class PeerConnectionManager {
       await this.pc.setLocalDescription(offer)
       this.signaling.send({
         type: 'offer',
-        payload: { type: 'offer', sdp: this.pc.localDescription?.sdp ?? '' },
+        payload: {
+          type: 'offer',
+          sdp: this.pc.localDescription?.sdp ?? '',
+          ...(fresh ? { fresh: true } : {}),
+        },
       })
     } catch {
       // Recovery timeout handles persistent failures.
@@ -404,7 +410,19 @@ export class PeerConnectionManager {
       if (this.slot === 'A') this.rebuildPeerConnectionAndNegotiate()
       return
     }
+
+    const shouldRebuildForOffer = signalType === 'offer' && payload && 'sdp' in payload && (
+      payload.fresh === true
+      || this.pc?.connectionState === 'failed'
+      || this.pc?.connectionState === 'closed'
+      || this.pc?.iceConnectionState === 'failed'
+      || this.pc?.iceConnectionState === 'closed'
+    )
     if (!this.pc) this.setupInitialPeerConnection()
+    else if (shouldRebuildForOffer) {
+      this.createPeerConnection()
+      this.startConnectTimeout()
+    }
     const pc = this.pc!
 
     if (signalType === 'ice' && payload && 'candidate' in payload) {
@@ -440,6 +458,7 @@ export class PeerConnectionManager {
         await this.refreshSafetyCode()
       } catch {
         if (this.slot === 'A') this.rebuildPeerConnectionAndNegotiate()
+        else this.signaling?.send({ type: 'renegotiate' })
       }
     }
   }
@@ -451,7 +470,7 @@ export class PeerConnectionManager {
       if (this.pc && this.iceRestartAttempts < 2) {
         this.iceRestartAttempts += 1
         this.startConnectTimeout()
-        void this.sendOffer(true)
+        void this.sendOffer(true, false)
       } else {
         this.rebuildPeerConnectionAndNegotiate()
       }
@@ -462,12 +481,17 @@ export class PeerConnectionManager {
 
   private rebuildPeerConnectionAndNegotiate(): void {
     if (this.mode !== 'online' || this.disposed || !this.peerOnline) return
-    const pc = this.createPeerConnection()
-    this.callbacks.onPhase('reconnecting', '正在重建点对点加密通道…')
-    this.startConnectTimeout()
-    if (this.slot === 'A') {
-      this.attachDataChannel(pc.createDataChannel('p2p-transfer', { ordered: true }))
-      void this.sendOffer(false)
+    this.suppressNegotiationNeeded = true
+    try {
+      const pc = this.createPeerConnection()
+      this.callbacks.onPhase('reconnecting', '正在重建点对点加密通道…')
+      this.startConnectTimeout()
+      if (this.slot === 'A') {
+        this.attachDataChannel(pc.createDataChannel('p2p-transfer', { ordered: true }))
+        void this.sendOffer(false, true)
+      }
+    } finally {
+      this.suppressNegotiationNeeded = false
     }
   }
 

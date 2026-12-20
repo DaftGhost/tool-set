@@ -12,9 +12,11 @@ function sdpWithFingerprint(hexByte: string): string {
 }
 
 describe('safetyCode', () => {
-  it('extracts and normalizes SHA-256 DTLS fingerprints', () => {
+  it('extracts and normalizes SHA-256 DTLS fingerprints case-insensitively', () => {
     const fp = extractDtlsFingerprint(sdpWithFingerprint('ab'))
     expect(fp).toBe('AB'.repeat(32))
+    const upper = sdpWithFingerprint('cd').replace('sha-256', 'SHA-256')
+    expect(extractDtlsFingerprint(upper)).toBe('CD'.repeat(32))
     expect(extractDtlsFingerprint('v=0\r\nm=application 9')).toBeNull()
   })
 

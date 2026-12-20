@@ -1,4 +1,4 @@
-import { apiPrefix } from '../protocol/signalingTypes.ts'
+import { apiPrefix, reconnectGraceMs } from '../protocol/signalingTypes.ts'
 import type {
   ClientSignalMessage,
   CreateRoomResponse,
@@ -39,10 +39,25 @@ export async function joinRoom(code: string): Promise<JoinRoomResponse> {
   return response.json() as Promise<JoinRoomResponse>
 }
 
+export async function cancelRoom(code: string, peerToken: string): Promise<void> {
+  try {
+    await fetch(`${apiPrefix}/rooms/${encodeURIComponent(code.trim())}`, {
+      method: 'DELETE',
+      headers: { 'x-peer-token': peerToken },
+    })
+  } catch {
+    // Best-effort release; server TTL cleans up if unreachable.
+  }
+}
+
 export interface SignalingClientCallbacks {
   onMessage(message: ServerSignalMessage): void
   onSocketState(state: 'connecting' | 'open' | 'closed'): void
 }
+
+const MAX_RECONNECT_ATTEMPTS = 12
+const MAX_RECONNECT_WINDOW_MS = reconnectGraceMs + 5_000
+const TERMINAL_CLOSE_REASONS = new Set(['peer-left', 'expired', 'grace-timeout'])
 
 export class SignalingClient {
   private readonly code: string
@@ -51,6 +66,7 @@ export class SignalingClient {
   private socket: WebSocket | null = null
   private closedByUser = false
   private reconnectAttempt = 0
+  private disconnectStartedAt: number | null = null
   private reconnectTimer: number | null = null
   private pingTimer: number | null = null
   private readonly handleOnline = () => {
@@ -120,6 +136,7 @@ export class SignalingClient {
     ws.onopen = () => {
       if (this.socket !== ws || this.closedByUser) return
       this.reconnectAttempt = 0
+      this.disconnectStartedAt = null
       this.callbacks.onSocketState('open')
       this.startPingLoop(ws)
     }
@@ -144,12 +161,34 @@ export class SignalingClient {
       // Handled by onclose retry loop.
     }
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.socket !== ws) return
       this.socket = null
       this.clearPingTimer()
       this.callbacks.onSocketState('closed')
-      if (!this.closedByUser) this.scheduleReconnect()
+      if (this.closedByUser) return
+
+      const reason = typeof event?.reason === 'string' ? event.reason : ''
+      if (reason === 'replaced') {
+        this.closedByUser = true
+        this.clearReconnectTimer()
+        this.callbacks.onMessage({
+          type: 'error',
+          error: 'REPLACED',
+          message: '该会话已在另一窗口接管，当前连接已关闭。',
+        })
+        return
+      }
+      if (TERMINAL_CLOSE_REASONS.has(reason)) {
+        this.closedByUser = true
+        this.clearReconnectTimer()
+        this.callbacks.onMessage({
+          type: 'room-closed',
+          reason: reason as 'peer-left' | 'expired' | 'grace-timeout',
+        })
+        return
+      }
+      this.scheduleReconnect()
     }
   }
 
@@ -164,6 +203,16 @@ export class SignalingClient {
 
   private scheduleReconnect(): void {
     this.clearReconnectTimer()
+    const now = Date.now()
+    if (this.disconnectStartedAt === null) this.disconnectStartedAt = now
+    if (
+      this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS
+      || now - this.disconnectStartedAt >= MAX_RECONNECT_WINDOW_MS
+    ) {
+      this.closedByUser = true
+      this.callbacks.onMessage({ type: 'room-closed', reason: 'grace-timeout' })
+      return
+    }
     const delayMs = Math.min(8_000, 500 * (2 ** Math.min(this.reconnectAttempt, 4)))
     this.reconnectAttempt += 1
     this.reconnectTimer = window.setTimeout(() => this.connectNow(), delayMs)

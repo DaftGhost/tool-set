@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { maxActiveRooms, reconnectGraceMs, roomWaitTtlMs } from '../src/protocol/signalingTypes.ts'
+import { maxActiveRooms, reconnectGraceMs, roomMaxLifetimeMs, roomWaitTtlMs, wsAuthFailureRateLimit, wsMessageRateLimit } from '../src/protocol/signalingTypes.ts'
 import type { HubStateLike } from './signalingHub.ts'
 import { P2pSignalingHub } from './signalingHub.ts'
 
@@ -202,5 +202,80 @@ describe('P2pSignalingHub', () => {
     harness.advance(reconnectGraceMs + 1)
     await harness.hub.alarm()
     expect(serverB.closed).toBe(true)
+  })
+
+  it('rate limits excessive WS messages and auth failures and expires rooms at 4h max lifetime', async () => {
+    const harness = createHarness()
+    const created = await createAndParse(harness.hub, '10.0.3.1')
+    const wsHeaders = { upgrade: 'websocket' }
+    await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=${created.body.peerToken}`, { headers: wsHeaders }, '10.0.3.1'))
+    const serverA = harness.popServerSocket()
+
+    for (let i = 0; i < wsMessageRateLimit.limit; i += 1) {
+      await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'ice', payload: { candidate: 'c' } }))
+    }
+    await harness.hub.webSocketMessage(serverA, JSON.stringify({ type: 'ice', payload: { candidate: 'overflow' } }))
+    expect(serverA.parsedMessages().some((m) => m.type === 'error' && m.error === 'RATE_LIMITED')).toBe(true)
+
+    for (let i = 0; i < wsAuthFailureRateLimit.limit; i += 1) {
+      const bad = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=wrong`, { headers: wsHeaders }, '10.0.3.99'))
+      expect(bad.status).toBe(403)
+    }
+    const blocked = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}/ws?token=wrong`, { headers: wsHeaders }, '10.0.3.99'))
+    expect(blocked.status).toBe(429)
+
+    // Delete room explicitly with valid peer token.
+    const badDel = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}`, { method: 'DELETE', headers: { 'x-peer-token': 'nope' } }, '10.0.3.1'))
+    expect(badDel.status).toBe(403)
+    const okDel = await harness.hub.fetch(makeRequest(`/rooms/${created.body.code}`, { method: 'DELETE', headers: { 'x-peer-token': created.body.peerToken } }, '10.0.3.1'))
+    expect(okDel.status).toBe(200)
+    expect(serverA.closed).toBe(true)
+
+    // 4h max lifetime cleanup.
+    const room2 = await createAndParse(harness.hub, '10.0.4.1')
+    await harness.hub.fetch(makeRequest(`/rooms/${room2.body.code}/join`, { method: 'POST' }, '10.0.4.2'))
+    harness.advance(roomMaxLifetimeMs + 1)
+    await harness.hub.alarm()
+    const afterMax = await harness.hub.fetch(makeRequest(`/rooms/${room2.body.code}/join`, { method: 'POST' }, '10.0.4.3'))
+    expect(afterMax.status).toBe(404)
+  })
+
+  it('upgrades a legacy rooms table missing max_expires_at cleanly', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`
+      CREATE TABLE rooms (
+        code TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        slot_a_token TEXT NOT NULL,
+        slot_b_token TEXT,
+        slot_a_ip TEXT NOT NULL,
+        slot_b_ip TEXT,
+        slot_a_connected INTEGER NOT NULL DEFAULT 0,
+        slot_b_connected INTEGER NOT NULL DEFAULT 0,
+        grace_until INTEGER
+      )
+    `)
+    const state: HubStateLike = {
+      storage: {
+        sql: {
+          exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
+            const stmt = db.prepare(query)
+            if (query.trim().toUpperCase().startsWith('SELECT')) {
+              return { toArray: () => stmt.all(...(bindings as Array<string | number | null>)) as T[] }
+            }
+            stmt.run(...(bindings as Array<string | number | null>))
+            return { toArray: () => [] as T[] }
+          },
+        },
+        async setAlarm() {},
+        async deleteAlarm() {},
+      },
+      acceptWebSocket() {},
+      getWebSockets: () => [],
+    }
+    const upgradedHub = new P2pSignalingHub(state, {})
+    const res = await upgradedHub.fetch(makeRequest('/rooms', { method: 'POST' }, '10.0.9.1'))
+    expect(res.status).toBe(201)
   })
 })
