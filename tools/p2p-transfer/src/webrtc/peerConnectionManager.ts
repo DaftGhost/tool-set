@@ -36,6 +36,12 @@ const MANUAL_GATHER_TIMEOUT_MS = 4_000
 
 const NAT_FAIL_MESSAGE = '当前网络环境限制了点对点直连（未配置中继服务器）。建议切换到同一 Wi-Fi / 局域网或更换网络后重试。'
 
+export const WEBRTC_UNAVAILABLE_MESSAGE = '当前浏览器的 WebRTC 已被禁用或不受支持（常见原因：防 WebRTC 泄漏/隐私扩展拦截）。请为本站放行或临时关闭相关扩展后重试。'
+
+export function isWebRtcAvailable(): boolean {
+  return typeof RTCPeerConnection === 'function'
+}
+
 function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve()
   return new Promise((resolve) => {
@@ -107,6 +113,9 @@ export class PeerConnectionManager {
   }
 
   async startOnline(code: string, slot: PeerSlot, peerToken: string, initialPeerOnline = false): Promise<void> {
+    if (!isWebRtcAvailable()) {
+      throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
+    }
     this.cleanupSession()
     this.disposed = false
     this.mode = 'online'
@@ -196,7 +205,7 @@ export class PeerConnectionManager {
 
   private async ensureCertificate(): Promise<void> {
     if (this.sessionCertificate) return
-    if (typeof RTCPeerConnection === 'undefined' || typeof RTCPeerConnection.generateCertificate !== 'function') return
+    if (!isWebRtcAvailable() || typeof RTCPeerConnection.generateCertificate !== 'function') return
     try {
       const keygen: EcKeyGenParams = { name: 'ECDSA', namedCurve: 'P-256' }
       this.sessionCertificate = await RTCPeerConnection.generateCertificate(keygen)
@@ -225,7 +234,18 @@ export class PeerConnectionManager {
     const config: RTCConfiguration = this.sessionCertificate
       ? { ...RTC_CONFIG, certificates: [this.sessionCertificate] }
       : RTC_CONFIG
-    const pc = new RTCPeerConnection(config)
+    if (!isWebRtcAvailable()) {
+      throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
+    }
+    let pc: RTCPeerConnection
+    try {
+      pc = new RTCPeerConnection(config)
+    } catch (error) {
+      if (error instanceof TypeError) {
+        throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
+      }
+      throw error
+    }
     this.pc = pc
 
     pc.onicecandidate = (event) => {

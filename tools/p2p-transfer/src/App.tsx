@@ -10,7 +10,7 @@ import { TimelineFeed } from './components/TimelineFeed.tsx'
 import { TransferController } from './transfer/transferController.ts'
 import type { TimelineItem } from './transfer/transferController.ts'
 import { COMPACT_SDP_PREFIX, inspectScannedPayload } from './webrtc/compactSdp.ts'
-import { PeerConnectionManager } from './webrtc/peerConnectionManager.ts'
+import { isWebRtcAvailable, PeerConnectionManager, WEBRTC_UNAVAILABLE_MESSAGE } from './webrtc/peerConnectionManager.ts'
 import type { ConnectionPhase } from './webrtc/peerConnectionManager.ts'
 import { cancelRoom, createRoom, joinRoom, SignalingRequestError } from './webrtc/signalingClient.ts'
 
@@ -157,7 +157,7 @@ export function P2pTransferApp({
     }
 
     let cancelled = false
-    if (initialManualOffer && typeof RTCPeerConnection !== 'undefined') {
+    if (initialManualOffer && isWebRtcAvailable()) {
       setBusy(true)
       setError('')
       void manager.acceptManualOffer(initialManualOffer)
@@ -206,6 +206,10 @@ export function P2pTransferApp({
   }
 
   async function handleCreateRoom() {
+    if (!isWebRtcAvailable()) {
+      setError(WEBRTC_UNAVAILABLE_MESSAGE)
+      return
+    }
     setBusy(true)
     setError('')
     setNotice('')
@@ -227,6 +231,10 @@ export function P2pTransferApp({
   }
 
   async function handleJoinRoom(code: string) {
+    if (!isWebRtcAvailable()) {
+      setError(WEBRTC_UNAVAILABLE_MESSAGE)
+      return
+    }
     setBusy(true)
     setError('')
     setNotice('')

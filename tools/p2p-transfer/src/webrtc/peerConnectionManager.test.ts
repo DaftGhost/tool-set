@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { PeerConnectionManager } from './peerConnectionManager.ts'
+import { PeerConnectionManager, WEBRTC_UNAVAILABLE_MESSAGE } from './peerConnectionManager.ts'
 import type { ConnectionPhase } from './peerConnectionManager.ts'
 import { SignalingClient } from './signalingClient.ts'
 import type { ServerSignalMessage } from '../protocol/signalingTypes.ts'
@@ -224,5 +224,22 @@ describe('PeerConnectionManager and SignalingClient', () => {
       await vi.advanceTimersByTimeAsync(9_000)
     }
     expect(received2.some((m) => m.type === 'room-closed' && m.reason === 'grace-timeout')).toBe(true)
+  })
+
+  it('rejects with friendly Chinese guidance when RTCPeerConnection is disabled or overwritten', async () => {
+    const createManager = () => new PeerConnectionManager({
+      onPhase: () => {},
+      onChannelOpen: () => {},
+      onChannelClose: () => {},
+      onChannelMessage: () => {},
+      onSafetyCode: () => {},
+      onRtt: () => {},
+      onPeerOnline: () => {},
+    })
+
+    for (const replacement of [undefined, null, () => {}]) {
+      vi.stubGlobal('RTCPeerConnection', replacement)
+      await expect(createManager().createManualOffer()).rejects.toThrow(WEBRTC_UNAVAILABLE_MESSAGE)
+    }
   })
 })
