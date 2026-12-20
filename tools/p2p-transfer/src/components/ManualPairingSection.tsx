@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import { COMPACT_SDP_PREFIX } from '../webrtc/compactSdp.ts'
+import type { ConnectionProgress } from '../webrtc/connectionProgress.ts'
+import { ConnectionProgressList } from './ConnectionProgressList.tsx'
 import { QrCodeSvg } from './QrCodeSvg.tsx'
 
 interface Props {
@@ -8,6 +10,7 @@ interface Props {
   manualOfferShareUrl: string
   manualAnswer: string
   manualStatus: 'idle' | 'connecting' | 'failed'
+  connectionProgress?: ConnectionProgress | null
   onCreateManualOffer: () => void
   onOpenScanner: (prompt: 'any' | 'answer') => void
   onSmartPayload: (raw: string) => void
@@ -71,6 +74,7 @@ export function ManualPairingSection({
   manualOfferShareUrl,
   manualAnswer,
   manualStatus,
+  connectionProgress = null,
   onCreateManualOffer,
   onOpenScanner,
   onSmartPayload,
@@ -107,6 +111,12 @@ export function ManualPairingSection({
               : '已识别回执二维码，正在与对方设备完成加密握手。'}
           </p>
         </div>
+        {connectionProgress?.mode === 'manual' && (
+          <ConnectionProgressList
+            steps={connectionProgress.steps}
+            ariaLabel={stage === 'failed' ? '失败阶段' : '离线连接进度'}
+          />
+        )}
         <button
           type="button"
           className="min-h-control rounded-control border border-line bg-transparent px-4 py-2 text-value font-semibold text-muted transition-colors enabled:hover:border-clay enabled:hover:text-danger"
@@ -210,7 +220,11 @@ export function ManualPairingSection({
           </p>
         )}
 
-        <p className="text-ui font-semibold text-primary">等待对方扫描确认…</p>
+        {connectionProgress?.mode === 'manual' ? (
+          <ConnectionProgressList steps={connectionProgress.steps} ariaLabel="离线连接进度" />
+        ) : (
+          <p className="text-ui font-semibold text-primary">等待对方扫描确认…</p>
+        )}
 
         <div className="flex flex-wrap items-center justify-center gap-2">
           <button
@@ -239,7 +253,11 @@ export function ManualPairingSection({
     >
       <div>
         <h2 id="manual-idle-heading" className="text-title text-ink">离线直连</h2>
-        <p className="mt-1.5 text-ui text-muted">不经过服务器，两台设备互扫二维码直接连接。</p>
+        <p className="mt-1.5 text-ui text-muted">
+          {busy && connectionProgress?.mode === 'manual'
+            ? connectionProgress.headline
+            : '不经过服务器，两台设备互扫二维码直接连接。'}
+        </p>
       </div>
 
       <div className="grid gap-3">

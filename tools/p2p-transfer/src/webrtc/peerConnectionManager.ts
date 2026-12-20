@@ -1,27 +1,20 @@
-import {
-  decodeManualPayloadWithMeta,
-  encodeCompactSdp,
-  extractOfferTag,
-} from './compactSdp.ts'
+import { runAcceptManualOffer, runApplyManualAnswer, runCreateManualOffer } from './manualPairingFlow.ts'
+import type { ManualFlowContext } from './manualPairingFlow.ts'
 import {
   CONNECT_TIMEOUT_MS,
   createConfiguredPeerConnection,
   createSessionCertificate,
   disposePeerConnection,
-  HEARTBEAT_INTERVAL_MS,
+  HeartbeatTimer,
   isWebRtcAvailable,
   MANUAL_ANSWER_MISMATCH_MESSAGE,
-  MANUAL_CONNECT_TIMEOUT_MS,
-  MANUAL_GATHER_TIMEOUT_MS,
   MANUAL_WAIT_TIMEOUT_MESSAGE,
-  MANUAL_WAIT_TIMEOUT_MS,
-  MAX_MISSED_PONGS,
   sanitizeOutgoingIceCandidate,
   sanitizeOutgoingSdp,
-  waitForIceGathering,
   WEBRTC_UNAVAILABLE_MESSAGE,
 } from './peerConnectionConfig.ts'
-import type { ConnectionPhase, FailureHint, PeerCallbacks } from './peerConnectionConfig.ts'
+import type { ConnectionPhase, ConnectionProgress, FailureHint, PeerCallbacks } from './peerConnectionConfig.ts'
+import { ConnectionProgressTracker } from './connectionProgress.ts'
 import { CandidateTracker, diagnosePeerFailureDetailed } from './peerDiagnostics.ts'
 import type { FailureTrigger } from './peerDiagnostics.ts'
 import { SignalingClient } from './signalingClient.ts'
@@ -34,7 +27,7 @@ export {
   MANUAL_WAIT_TIMEOUT_MESSAGE,
   WEBRTC_UNAVAILABLE_MESSAGE,
 }
-export type { ConnectionPhase, FailureHint, PeerCallbacks }
+export type { ConnectionPhase, ConnectionProgress, FailureHint, PeerCallbacks }
 
 export class PeerConnectionManager {
   private readonly callbacks: PeerCallbacks
@@ -51,14 +44,14 @@ export class PeerConnectionManager {
   private suppressNegotiationNeeded = false
   private peerOnline = false
   private connectTimer: number | null = null
-  private heartbeatTimer: number | null = null
-  private lastPongAt = 0
-  private missedPongs = 0
+  private readonly heartbeat = new HeartbeatTimer()
   private iceRestartAttempts = 0
   private pendingCandidates: RTCIceCandidateInit[] = []
   private localManualOfferTag: string | null = null
   private failureReported = false
+  private inReconnect = false
   private readonly candidates = new CandidateTracker()
+  private readonly progress = new ConnectionProgressTracker()
 
   private readonly handleOnline = () => {
     if (this.mode !== 'online' || this.disposed) return
@@ -87,10 +80,18 @@ export class PeerConnectionManager {
   }
 
   notifyPong(sentTs: number): void {
-    this.lastPongAt = Date.now()
-    this.missedPongs = 0
-    const rtt = Math.max(0, this.lastPongAt - sentTs)
+    const rtt = Math.max(0, this.heartbeat.recordPong() - sentTs)
     this.callbacks.onRtt(rtt)
+  }
+
+  private emitProgress(): void {
+    if (this.disposed) return
+    const snap = this.candidates.snapshot()
+    this.progress.setCandidateCounts(snap.local.length, snap.remote.length)
+    this.callbacks.onProgress?.(this.progress.snapshot())
+    if (this.inReconnect && this.mode === 'online' && !this.isChannelOpen()) {
+      this.callbacks.onPhase('reconnecting', this.progress.reconnectingDetail())
+    }
   }
 
   async startOnline(code: string, slot: PeerSlot, peerToken: string, initialPeerOnline = false): Promise<void> {
@@ -102,11 +103,15 @@ export class PeerConnectionManager {
     this.mode = 'online'
     this.slot = slot
     this.hasConnectedOnce = false
+    this.inReconnect = false
     this.peerOnline = initialPeerOnline
     this.iceRestartAttempts = 0
     this.sessionCertificate = null
+    this.progress.reset('online', slot)
+    this.progress.setPeerOnline(initialPeerOnline)
     this.callbacks.onSafetyCode(null)
     this.callbacks.onRtt(null)
+    this.emitProgress()
     await this.ensureCertificate()
 
     window.addEventListener('online', this.handleOnline)
@@ -116,6 +121,8 @@ export class PeerConnectionManager {
     this.signaling = new SignalingClient(code, peerToken, {
       onMessage: (message) => { void this.handleServerMessage(message) },
       onSocketState: (state) => {
+        this.progress.setSignalingOpen(state === 'open')
+        this.emitProgress()
         if (state === 'open' && this.hasConnectedOnce && this.channel?.readyState !== 'open') {
           this.attemptRecovery()
         }
@@ -124,63 +131,44 @@ export class PeerConnectionManager {
     this.signaling.start()
   }
 
-  async createManualOffer(): Promise<string> {
-    this.cleanupSession()
-    this.disposed = false
-    this.mode = 'manual'
-    this.slot = 'A'
-    this.hasConnectedOnce = false
-    this.sessionCertificate = null
-    this.callbacks.onSafetyCode(null)
-    await this.ensureCertificate()
+  private manualContext(): ManualFlowContext {
+    return {
+      resetForManual: (slot) => {
+        this.cleanupSession()
+        this.disposed = false
+        this.mode = 'manual'
+        this.slot = slot
+        this.hasConnectedOnce = false
+        this.inReconnect = false
+        this.sessionCertificate = null
+        this.progress.reset('manual', slot)
+        this.callbacks.onSafetyCode(null)
+      },
+      ensureCertificate: () => this.ensureCertificate(),
+      createPeerConnection: () => this.createPeerConnection(),
+      attachDataChannel: (channel) => this.attachDataChannel(channel),
+      getPeerConnection: () => this.pc,
+      getOfferTag: () => this.localManualOfferTag,
+      setOfferTag: (tag) => { this.localManualOfferTag = tag },
+      candidates: this.candidates,
+      progress: this.progress,
+      emitProgress: () => this.emitProgress(),
+      onPhase: (phase, detail) => this.callbacks.onPhase(phase, detail),
+      startConnectTimeout: (timeoutMs, trigger) => this.startConnectTimeout(timeoutMs, trigger),
+      refreshSafetyCode: () => this.refreshSafetyCode(),
+    }
+  }
 
-    const pc = this.createPeerConnection()
-    this.attachDataChannel(pc.createDataChannel('p2p-transfer', { ordered: true }))
-    const offer = await pc.createOffer()
-    await pc.setLocalDescription(offer)
-    await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
-    const localSdp = pc.localDescription?.sdp ?? ''
-    this.candidates.recordLocalSdp(localSdp)
-    this.localManualOfferTag = extractOfferTag(localSdp)
-    this.callbacks.onPhase('waiting-peer', '等待对方扫码或粘贴应答码')
-    return encodeCompactSdp('offer', localSdp)
+  async createManualOffer(): Promise<string> {
+    return runCreateManualOffer(this.manualContext())
   }
 
   async acceptManualOffer(rawOffer: string): Promise<string> {
-    const parsed = decodeManualPayloadWithMeta(rawOffer, 'offer')
-    const offerTag = extractOfferTag(parsed.description.sdp ?? '')
-    this.cleanupSession()
-    this.disposed = false
-    this.mode = 'manual'
-    this.slot = 'B'
-    this.hasConnectedOnce = false
-    this.sessionCertificate = null
-    this.callbacks.onSafetyCode(null)
-    await this.ensureCertificate()
-
-    const pc = this.createPeerConnection()
-    this.candidates.recordRemoteSdp(parsed.description.sdp)
-    await pc.setRemoteDescription(parsed.description)
-    const answer = await pc.createAnswer()
-    await pc.setLocalDescription(answer)
-    await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
-    this.candidates.recordLocalSdp(pc.localDescription?.sdp)
-    this.callbacks.onPhase('connecting', '等待对方扫描回执二维码…')
-    this.startConnectTimeout(MANUAL_WAIT_TIMEOUT_MS, 'wait-timeout')
-    return encodeCompactSdp('answer', pc.localDescription?.sdp ?? '', { offerTag })
+    return runAcceptManualOffer(this.manualContext(), rawOffer)
   }
 
   async applyManualAnswer(rawAnswer: string): Promise<void> {
-    const parsed = decodeManualPayloadWithMeta(rawAnswer, 'answer')
-    if (!this.pc) throw new Error('请先生成邀请二维码。')
-    if (parsed.offerTag && this.localManualOfferTag && parsed.offerTag !== this.localManualOfferTag) {
-      throw new Error(MANUAL_ANSWER_MISMATCH_MESSAGE)
-    }
-    this.candidates.recordRemoteSdp(parsed.description.sdp)
-    await this.pc.setRemoteDescription(parsed.description)
-    this.callbacks.onPhase('connecting')
-    this.startConnectTimeout(MANUAL_CONNECT_TIMEOUT_MS, 'connect-timeout')
-    await this.refreshSafetyCode()
+    return runApplyManualAnswer(this.manualContext(), rawAnswer)
   }
 
   retryConnection(): void {
@@ -196,6 +184,7 @@ export class PeerConnectionManager {
     this.signaling = null
     this.sessionCertificate = null
     this.cleanupSession()
+    this.callbacks.onProgress?.(null)
     this.callbacks.onPhase('closed')
   }
 
@@ -224,7 +213,10 @@ export class PeerConnectionManager {
     this.pc = pc
 
     pc.onicecandidate = (event) => {
-      if (event.candidate?.candidate) this.candidates.recordLocalLine(event.candidate.candidate)
+      if (event.candidate?.candidate) {
+        this.candidates.recordLocalLine(event.candidate.candidate)
+        this.emitProgress()
+      }
       if (this.mode !== 'online' || !event.candidate) return
       const payload = sanitizeOutgoingIceCandidate(event.candidate.toJSON() as SignalIcePayload)
       if (payload) this.signaling?.send({ type: 'ice', payload })
@@ -242,20 +234,29 @@ export class PeerConnectionManager {
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc || this.disposed) return
       const state = pc.iceConnectionState
+      this.progress.setIceState(state)
       if (state === 'disconnected' || state === 'failed') {
         if (this.hasConnectedOnce && this.mode === 'online') {
-          this.callbacks.onPhase('reconnecting', '网络波动，正在自动尝试恢复直连…')
+          this.inReconnect = true
+          this.progress.markReconnecting()
+          this.emitProgress()
           this.attemptRecovery()
-        } else if (state === 'failed' && !this.isManualAnswererWaiting()) {
+          return
+        }
+        if (state === 'failed' && !this.isManualAnswererWaiting()) {
           void this.reportFailure(pc, 'ice-failed')
+          return
         }
       }
+      this.emitProgress()
     }
 
     pc.onconnectionstatechange = () => {
       if (this.pc !== pc || this.disposed) return
       if (pc.connectionState === 'connected') {
         this.iceRestartAttempts = 0
+        this.progress.setConnectionConnected()
+        this.emitProgress()
         void this.refreshSafetyCode()
       } else if (pc.connectionState === 'failed' && !this.hasConnectedOnce && !this.isManualAnswererWaiting()) {
         void this.reportFailure(pc, 'connection-failed')
@@ -281,8 +282,21 @@ export class PeerConnectionManager {
       this.failureReported = false
       const isReconnect = this.hasConnectedOnce
       this.hasConnectedOnce = true
+      this.inReconnect = false
       this.iceRestartAttempts = 0
-      this.startHeartbeat()
+      this.progress.setChannelOpen()
+      this.emitProgress()
+      this.heartbeat.start({
+        isOpen: () => Boolean(this.channel && this.channel.readyState === 'open'),
+        canRecover: () => this.mode === 'online',
+        onTimeout: () => {
+          this.inReconnect = true
+          this.progress.markReconnecting()
+          this.emitProgress()
+          this.attemptRecovery()
+        },
+        onSendPing: (ts) => { this.sendRaw(JSON.stringify({ type: 'ping', ts })) },
+      })
       void this.refreshSafetyCode()
       this.callbacks.onPhase('connected')
       this.callbacks.onChannelOpen(isReconnect)
@@ -290,10 +304,12 @@ export class PeerConnectionManager {
 
     channel.onclose = () => {
       if (this.channel !== channel || this.disposed) return
-      this.stopHeartbeat()
+      this.heartbeat.stop()
       this.callbacks.onChannelClose()
       if (this.hasConnectedOnce && this.mode === 'online') {
-        this.callbacks.onPhase('reconnecting', '连接暂时中断，正在尝试续连…')
+        this.inReconnect = true
+        this.progress.markReconnecting()
+        this.emitProgress()
         this.attemptRecovery()
       } else if (!this.disposed) {
         this.callbacks.onPhase('closed')
@@ -310,7 +326,9 @@ export class PeerConnectionManager {
     if (this.disposed) return
     if (message.type === 'welcome') {
       this.peerOnline = message.peerOnline
+      this.progress.setPeerOnline(message.peerOnline)
       this.callbacks.onPeerOnline(message.peerOnline)
+      this.emitProgress()
       if (message.peerOnline) {
         if (!this.pc) this.setupInitialPeerConnection()
         else if (this.hasConnectedOnce && this.channel?.readyState !== 'open') this.attemptRecovery()
@@ -321,12 +339,18 @@ export class PeerConnectionManager {
     }
     if (message.type === 'peer-status') {
       this.peerOnline = message.peerOnline
+      this.progress.setPeerOnline(message.peerOnline)
       this.callbacks.onPeerOnline(message.peerOnline)
       if (message.peerOnline) {
+        this.emitProgress()
         if (!this.pc) this.setupInitialPeerConnection()
         else if (this.channel?.readyState !== 'open') this.attemptRecovery()
       } else if (this.hasConnectedOnce) {
-        this.callbacks.onPhase('reconnecting', '对方网络波动，保留名额等待恢复（60 秒）…')
+        this.inReconnect = true
+        this.progress.markReconnecting()
+        this.emitProgress()
+      } else {
+        this.emitProgress()
       }
       return
     }
@@ -374,6 +398,8 @@ export class PeerConnectionManager {
           ...(fresh ? { fresh: true } : {}),
         },
       })
+      this.progress.markOfferExchanged()
+      this.emitProgress()
     } catch {
       // Recovery timeout handles persistent failures.
     } finally {
@@ -406,6 +432,7 @@ export class PeerConnectionManager {
 
     if (signalType === 'ice' && payload && 'candidate' in payload) {
       this.candidates.recordRemoteLine(payload.candidate)
+      this.emitProgress()
       try {
         if (pc.remoteDescription) await pc.addIceCandidate(payload)
         else this.pendingCandidates.push(payload)
@@ -429,13 +456,18 @@ export class PeerConnectionManager {
           await pc.addIceCandidate(candidate).catch(() => {})
         }
         if (signalType === 'offer') {
+          this.progress.markOfferExchanged()
           const answer = await pc.createAnswer()
           await pc.setLocalDescription(answer)
           this.signaling?.send({
             type: 'answer',
             payload: { type: 'answer', sdp: sanitizeOutgoingSdp(pc.localDescription?.sdp ?? '') },
           })
+          this.progress.markAnswerExchanged()
+        } else {
+          this.progress.markAnswerExchanged()
         }
+        this.emitProgress()
         await this.refreshSafetyCode()
       } catch {
         if (this.slot === 'A') this.rebuildPeerConnectionAndNegotiate()
@@ -450,6 +482,8 @@ export class PeerConnectionManager {
     if (this.slot === 'A') {
       if (this.pc && this.iceRestartAttempts < 2) {
         this.iceRestartAttempts += 1
+        this.progress.prepareNewAttempt()
+        this.emitProgress()
         this.startConnectTimeout()
         void this.sendOffer(true, false)
       } else {
@@ -465,7 +499,9 @@ export class PeerConnectionManager {
     this.suppressNegotiationNeeded = true
     try {
       const pc = this.createPeerConnection()
-      this.callbacks.onPhase('reconnecting', '正在重建点对点加密通道…')
+      if (this.hasConnectedOnce) this.inReconnect = true
+      this.progress.prepareNewAttempt()
+      this.emitProgress()
       this.startConnectTimeout()
       if (this.slot === 'A') {
         this.attachDataChannel(pc.createDataChannel('p2p-transfer', { ordered: true }))
@@ -506,6 +542,9 @@ export class PeerConnectionManager {
       observed: this.candidates.snapshot(),
     })
     if (this.disposed || (targetPc && this.pc !== targetPc) || this.isChannelOpen()) return
+    this.inReconnect = false
+    this.progress.markFailed()
+    this.emitProgress()
     if (this.mode === 'online' && !this.hasConnectedOnce && this.signaling) {
       this.signaling.close(false)
       this.signaling = null
@@ -520,35 +559,10 @@ export class PeerConnectionManager {
     }
   }
 
-  private startHeartbeat(): void {
-    this.stopHeartbeat()
-    this.lastPongAt = Date.now()
-    this.missedPongs = 0
-    this.heartbeatTimer = window.setInterval(() => {
-      if (!this.channel || this.channel.readyState !== 'open') return
-      if (Date.now() - this.lastPongAt > HEARTBEAT_INTERVAL_MS * 1.5) {
-        this.missedPongs += 1
-        if (this.missedPongs >= MAX_MISSED_PONGS && this.mode === 'online') {
-          this.stopHeartbeat()
-          this.callbacks.onPhase('reconnecting', '心跳超时，正在尝试自动续连…')
-          this.attemptRecovery()
-          return
-        }
-      }
-      this.sendRaw(JSON.stringify({ type: 'ping', ts: Date.now() }))
-    }, HEARTBEAT_INTERVAL_MS)
-  }
-
-  private stopHeartbeat(): void {
-    if (this.heartbeatTimer !== null) {
-      window.clearInterval(this.heartbeatTimer)
-      this.heartbeatTimer = null
-    }
-  }
-
   private cleanupSession(): void {
     this.clearConnectTimeout()
-    this.stopHeartbeat()
+    this.heartbeat.stop()
+    this.inReconnect = false
     this.localManualOfferTag = null
     this.failureReported = false
     this.candidates.reset()

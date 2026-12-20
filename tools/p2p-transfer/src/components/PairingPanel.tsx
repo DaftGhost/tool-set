@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
+import type { ConnectionProgress } from '../webrtc/connectionProgress.ts'
+import { ConnectionProgressList } from './ConnectionProgressList.tsx'
 import { ManualPairingSection } from './ManualPairingSection.tsx'
 import { QrCodeSvg } from './QrCodeSvg.tsx'
 
@@ -16,6 +18,7 @@ interface Props {
   activeRoom: ActiveRoomView | null
   onlineStatus: 'idle' | 'waiting' | 'connecting' | 'failed'
   sessionRoomCode: string | null
+  connectionProgress?: ConnectionProgress | null
   linkJoinCode: string
   onClearLinkJoinCode: () => void
   busy: boolean
@@ -53,6 +56,7 @@ export function PairingPanel({
   activeRoom,
   onlineStatus,
   sessionRoomCode,
+  connectionProgress = null,
   linkJoinCode,
   onClearLinkJoinCode,
   busy,
@@ -130,6 +134,9 @@ export function PairingPanel({
               <h2 id="online-failed-heading" className="text-title text-ink">连接未成功</h2>
               <p className="mt-1.5 text-ui text-muted">请查看上方提示，调整网络后重新发起配对。</p>
             </div>
+            {connectionProgress?.mode === 'online' && (
+              <ConnectionProgressList steps={connectionProgress.steps} ariaLabel="失败阶段" />
+            )}
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
@@ -154,13 +161,18 @@ export function PairingPanel({
             aria-labelledby="online-connecting-heading"
           >
             <div>
-              <h2 id="online-connecting-heading" className="text-title text-ink">正在建立直连…</h2>
+              <h2 id="online-connecting-heading" className="text-title text-ink">
+                {connectionProgress?.mode === 'online' ? connectionProgress.headline : '正在建立直连…'}
+              </h2>
               <p className="mt-1.5 text-ui text-muted">
                 {sessionRoomCode
-                  ? `配对码 ${formatCode(sessionRoomCode)} · 双方已进入配对，正在完成点对点加密握手。`
-                  : '双方已进入配对，正在完成点对点加密握手。'}
+                  ? `配对码 ${formatCode(sessionRoomCode)} · 双方进度实时同步，无需刷新页面。`
+                  : '正在完成点对点加密握手，请勿关闭当前页面。'}
               </p>
             </div>
+            {connectionProgress?.mode === 'online' && (
+              <ConnectionProgressList steps={connectionProgress.steps} ariaLabel="连接进度" />
+            )}
             <button
               type="button"
               className="min-h-control rounded-control border border-line bg-transparent px-4 py-2 text-value font-semibold text-muted transition-colors enabled:hover:border-clay enabled:hover:text-danger"
@@ -310,6 +322,7 @@ export function PairingPanel({
           manualOfferShareUrl={manualOfferShareUrl}
           manualAnswer={manualAnswer}
           manualStatus={manualStatus}
+          connectionProgress={connectionProgress}
           onCreateManualOffer={onCreateManualOffer}
           onOpenScanner={onOpenScanner}
           onSmartPayload={onSmartPayload}

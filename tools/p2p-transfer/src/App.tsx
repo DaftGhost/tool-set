@@ -10,47 +10,19 @@ import { SessionStatusBar } from './components/SessionStatusBar.tsx'
 import { TimelineFeed } from './components/TimelineFeed.tsx'
 import { TransferController } from './transfer/transferController.ts'
 import type { TimelineItem } from './transfer/transferController.ts'
-import { COMPACT_SDP_PREFIX, inspectScannedPayload } from './webrtc/compactSdp.ts'
+import { inspectScannedPayload } from './webrtc/compactSdp.ts'
 import { isWebRtcAvailable, PeerConnectionManager, WEBRTC_UNAVAILABLE_MESSAGE } from './webrtc/peerConnectionManager.ts'
-import type { ConnectionPhase, FailureHint } from './webrtc/peerConnectionManager.ts'
+import type { ConnectionPhase, ConnectionProgress, FailureHint } from './webrtc/peerConnectionManager.ts'
+import {
+  buildManualOfferUrl,
+  buildShareUrl,
+  clearPairingParamsFromUrl,
+  readInitialJoinCode,
+  readInitialManualOffer,
+} from './webrtc/pairingUrl.ts'
 import { cancelRoom, createRoom, joinRoom, SignalingRequestError } from './webrtc/signalingClient.ts'
 
 const clipboard = new BrowserClipboard()
-
-function readInitialJoinCode(): string {
-  if (typeof window === 'undefined') return ''
-  const raw = new URLSearchParams(window.location.search).get('code') ?? ''
-  return /^\d{6}$/.test(raw) ? raw : ''
-}
-
-function readInitialManualOffer(): string {
-  if (typeof window === 'undefined') return ''
-  const hashRaw = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('manualOffer')?.trim() ?? ''
-  if (hashRaw.startsWith(COMPACT_SDP_PREFIX)) return hashRaw
-  const searchRaw = new URLSearchParams(window.location.search).get('manualOffer')?.trim() ?? ''
-  return searchRaw.startsWith(COMPACT_SDP_PREFIX) ? searchRaw : ''
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
-}
-
-function buildShareUrl(code: string): string {
-  const url = new URL(window.location.href)
-  url.search = ''
-  url.hash = ''
-  url.searchParams.set('code', code)
-  return url.toString()
-}
-
-function buildManualOfferUrl(token: string): string {
-  if (!token.startsWith(COMPACT_SDP_PREFIX) || typeof window === 'undefined') return ''
-  if (isLoopbackHost(window.location.hostname)) return ''
-  const url = new URL(window.location.href)
-  url.search = ''
-  url.hash = `manualOffer=${encodeURIComponent(token)}`
-  return url.toString()
-}
 
 export interface P2pTransferAppProps {
   copyText?: (text: string) => Promise<void>
@@ -75,6 +47,7 @@ export function P2pTransferApp({
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [failureHint, setFailureHint] = useState<FailureHint | null>(null)
+  const [connectionProgress, setConnectionProgress] = useState<ConnectionProgress | null>(null)
   const [activeRoom, setActiveRoom] = useState<ActiveRoomView | null>(null)
   const [sessionRoomCode, setSessionRoomCode] = useState<string | null>(null)
   const [hasConnectedInSession, setHasConnectedInSession] = useState(initialPhase === 'connected')
@@ -133,11 +106,13 @@ export function P2pTransferApp({
           setRttMs(null)
           setSafetyCode(null)
           setFailureHint(null)
+          setConnectionProgress(null)
           if (detail) setError(detail)
         } else if (nextPhase === 'connected') {
           hasConnectedRef.current = true
           setError('')
           setFailureHint(null)
+          setConnectionProgress(null)
           setActiveRoom(null)
           setLinkJoinCode('')
           setHasConnectedInSession(true)
@@ -157,6 +132,7 @@ export function P2pTransferApp({
       onChannelMessage: (data) => controller.handleMessage(data),
       onSafetyCode: (code) => setSafetyCode(code),
       onRtt: (nextRtt) => setRttMs(nextRtt),
+      onProgress: (nextProgress) => setConnectionProgress(nextProgress),
       onPeerOnline: (online) => {
         if (online) setNotice('对方已进入配对，正在建立直连…')
       },
@@ -165,20 +141,7 @@ export function P2pTransferApp({
     transferRef.current = controller
     peerRef.current = manager
 
-    if (typeof window !== 'undefined' && (window.location.search.includes('manualOffer=') || window.location.search.includes('code=') || window.location.hash.includes('manualOffer='))) {
-      const cleanUrl = new URL(window.location.href)
-      cleanUrl.searchParams.delete('manualOffer')
-      cleanUrl.searchParams.delete('code')
-      if (cleanUrl.hash) {
-        const hashParams = new URLSearchParams(cleanUrl.hash.replace(/^#/, ''))
-        if (hashParams.has('manualOffer')) {
-          hashParams.delete('manualOffer')
-          const nextHash = hashParams.toString()
-          cleanUrl.hash = nextHash ? `#${nextHash}` : ''
-        }
-      }
-      window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`)
-    }
+    clearPairingParamsFromUrl()
 
     let cancelled = false
     if (initialManualOffer && isWebRtcAvailable()) {
@@ -290,6 +253,7 @@ export function P2pTransferApp({
     setPhaseDetail('')
     setError('')
     setFailureHint(null)
+    setConnectionProgress(null)
     setNotice('')
   }
 
@@ -301,6 +265,7 @@ export function P2pTransferApp({
     setPhase('idle')
     setPhaseDetail('')
     setFailureHint(null)
+    setConnectionProgress(null)
     setNotice('')
     setError('配对码已过期，请重新生成。')
   }
@@ -317,6 +282,7 @@ export function P2pTransferApp({
     setManualAnswer('')
     setScanPrompt(null)
     setFailureHint(null)
+    setConnectionProgress(null)
     setNotice('已断开连接。')
   }
 
@@ -329,6 +295,7 @@ export function P2pTransferApp({
     setPhaseDetail('')
     setError('')
     setFailureHint(null)
+    setConnectionProgress(null)
     setNotice('')
   }
 
@@ -507,15 +474,19 @@ export function P2pTransferApp({
             setMode(nextMode)
             setError('')
             setFailureHint(null)
+            setConnectionProgress(null)
             setNotice('')
           }}
           activeRoom={activeRoom}
           onlineStatus={phase === 'failed' ? 'failed' : phase === 'connecting' ? 'connecting' : phase === 'waiting-peer' ? 'waiting' : 'idle'}
           sessionRoomCode={sessionRoomCode}
+          connectionProgress={connectionProgress}
           linkJoinCode={linkJoinCode}
           onClearLinkJoinCode={() => setLinkJoinCode('')}
           busy={busy}
-          waitingMessage={phase === 'waiting-peer' ? '等待扫描或输入配对码…' : phase === 'connecting' ? '正在建立直连…' : ''}
+          waitingMessage={phase === 'waiting-peer'
+            ? (connectionProgress?.mode === 'online' ? (connectionProgress.steps[0]?.detail ?? '等待扫描或输入配对码…') : '等待扫描或输入配对码…')
+            : phase === 'connecting' ? (connectionProgress?.headline ?? '正在建立直连…') : ''}
           onCreateRoom={() => { void handleCreateRoom() }}
           onCancelRoom={handleDisconnect}
           onRoomExpired={handleRoomExpired}

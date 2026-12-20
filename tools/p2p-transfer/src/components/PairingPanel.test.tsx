@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PairingPanel } from './PairingPanel.tsx'
 import type { ActiveRoomView } from './PairingPanel.tsx'
+import type { ConnectionProgress } from '../webrtc/connectionProgress.ts'
 
 afterEach(() => {
   cleanup()
@@ -15,6 +16,7 @@ function renderOnlinePanel(overrides: {
   activeRoom?: ActiveRoomView | null
   onlineStatus?: 'idle' | 'waiting' | 'connecting' | 'failed'
   sessionRoomCode?: string | null
+  connectionProgress?: ConnectionProgress | null
   onCreateRoom?: () => void
   onCancelRoom?: () => void
   onRoomExpired?: () => void
@@ -27,6 +29,7 @@ function renderOnlinePanel(overrides: {
       activeRoom={overrides.activeRoom ?? null}
       onlineStatus={overrides.onlineStatus ?? 'idle'}
       sessionRoomCode={overrides.sessionRoomCode ?? null}
+      connectionProgress={overrides.connectionProgress ?? null}
       linkJoinCode=""
       onClearLinkJoinCode={() => {}}
       busy={false}
@@ -60,11 +63,24 @@ describe('PairingPanel online states', () => {
       },
       onlineStatus: 'connecting',
       sessionRoomCode: '925516',
+      connectionProgress: {
+        mode: 'online',
+        slot: 'A',
+        headline: '正在逐一探测双方直连路径',
+        steps: [
+          { id: 'pairing', label: '配对就位', status: 'done' },
+          { id: 'handshake', label: '交换加密参数', status: 'done' },
+          { id: 'ice', label: '探测直连路径', detail: '本机 2 个地址 · 对方 3 个地址', status: 'active' },
+          { id: 'channel', label: '开启加密通道', status: 'pending' },
+        ],
+      },
       onCancelRoom,
     })
 
-    expect(screen.getByRole('heading', { name: '正在建立直连…' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '正在逐一探测双方直连路径' })).toBeInTheDocument()
     expect(screen.getByText(/925 516/)).toBeInTheDocument()
+    expect(screen.getByLabelText('连接进度')).toBeInTheDocument()
+    expect(screen.getByText('本机 2 个地址 · 对方 3 个地址')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: '等待对方加入' })).not.toBeInTheDocument()
     expect(screen.queryByText(/剩余有效期/)).not.toBeInTheDocument()
 
@@ -83,11 +99,24 @@ describe('PairingPanel online states', () => {
       },
       onlineStatus: 'failed',
       sessionRoomCode: '925516',
+      connectionProgress: {
+        mode: 'online',
+        slot: 'A',
+        headline: '探测直连路径未成功',
+        steps: [
+          { id: 'pairing', label: '配对就位', status: 'done' },
+          { id: 'handshake', label: '交换加密参数', status: 'done' },
+          { id: 'ice', label: '探测直连路径', detail: '本机 1 个地址 · 对方 2 个地址', status: 'failed' },
+          { id: 'channel', label: '开启加密通道', status: 'pending' },
+        ],
+      },
       onCreateRoom,
       onResetOnline,
     })
 
     expect(screen.getByRole('heading', { name: '连接未成功' })).toBeInTheDocument()
+    expect(screen.getByLabelText('失败阶段')).toBeInTheDocument()
+    expect(screen.getByText('✕')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: '等待对方加入' })).not.toBeInTheDocument()
     expect(screen.queryByText(/00:00/)).not.toBeInTheDocument()
 

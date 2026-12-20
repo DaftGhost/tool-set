@@ -1,4 +1,7 @@
 import type { SignalIcePayload } from '../protocol/signalingTypes.ts'
+import type { ConnectionProgress, ConnectionStepStatus, ConnectionStepView } from './connectionProgress.ts'
+
+export type { ConnectionProgress, ConnectionStepStatus, ConnectionStepView }
 
 export type ConnectionPhase =
   | 'idle'
@@ -19,6 +22,7 @@ export interface PeerCallbacks {
   onSafetyCode(code: string | null): void
   onRtt(rttMs: number | null): void
   onPeerOnline(online: boolean): void
+  onProgress?(progress: ConnectionProgress | null): void
 }
 
 export const ONLINE_RTC_CONFIG: RTCConfiguration = {
@@ -139,4 +143,46 @@ export function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): P
     const timer = window.setTimeout(finish, timeoutMs)
     pc.addEventListener('icegatheringstatechange', onStateChange)
   })
+}
+
+export class HeartbeatTimer {
+  private timer: number | null = null
+  private lastPongAt = 0
+  private missedPongs = 0
+
+  start(opts: {
+    isOpen: () => boolean
+    canRecover: () => boolean
+    onTimeout: () => void
+    onSendPing: (ts: number) => void
+  }): void {
+    this.stop()
+    this.lastPongAt = Date.now()
+    this.missedPongs = 0
+    this.timer = window.setInterval(() => {
+      if (!opts.isOpen()) return
+      if (Date.now() - this.lastPongAt > HEARTBEAT_INTERVAL_MS * 1.5) {
+        this.missedPongs += 1
+        if (this.missedPongs >= MAX_MISSED_PONGS && opts.canRecover()) {
+          this.stop()
+          opts.onTimeout()
+          return
+        }
+      }
+      opts.onSendPing(Date.now())
+    }, HEARTBEAT_INTERVAL_MS)
+  }
+
+  recordPong(): number {
+    this.lastPongAt = Date.now()
+    this.missedPongs = 0
+    return this.lastPongAt
+  }
+
+  stop(): void {
+    if (this.timer !== null) {
+      window.clearInterval(this.timer)
+      this.timer = null
+    }
+  }
 }

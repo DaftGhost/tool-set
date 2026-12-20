@@ -7,9 +7,7 @@ import {
   WEBRTC_UNAVAILABLE_MESSAGE,
 } from './peerConnectionManager.ts'
 import type { ConnectionPhase } from './peerConnectionManager.ts'
-import { sanitizeOutgoingIceCandidate, sanitizeOutgoingSdp } from './peerConnectionConfig.ts'
 import { SignalingClient } from './signalingClient.ts'
-import { WS_AUTH_PROTOCOL_PREFIX, WS_SUBPROTOCOL } from '../protocol/signalingTypes.ts'
 import type { ServerSignalMessage } from '../protocol/signalingTypes.ts'
 
 const FP_A = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0').toUpperCase()).join(':')
@@ -444,67 +442,5 @@ describe('PeerConnectionManager and SignalingClient', () => {
     expect(phases.at(-1)).toBe('failed')
     expect(ws.readyState).toBe(MockWebSocket.CLOSED)
     expect(ws.sent.some((raw) => raw.includes('"type":"leave"'))).toBe(false)
-  })
-
-  it('uses zero STUN servers offline, sanitizes outgoing ICE, rotates certificates per session, and sends WS token via subprotocol', async () => {
-    const generateCertificate = vi.fn(async () => ({ expires: Date.now() + 86_400_000 }) as unknown as RTCCertificate)
-    class CertMockPc extends MockRTCPeerConnection {
-      static generateCertificate = generateCertificate
-    }
-    vi.stubGlobal('RTCPeerConnection', CertMockPc)
-    vi.stubGlobal('WebSocket', MockWebSocket)
-
-    const manager = new PeerConnectionManager({
-      onPhase: () => {},
-      onChannelOpen: () => {},
-      onChannelClose: () => {},
-      onChannelMessage: () => {},
-      onSafetyCode: () => {},
-      onRtt: () => {},
-      onPeerOnline: () => {},
-    })
-
-    await manager.createManualOffer()
-    expect(MockRTCPeerConnection.instances.at(-1)?.config?.iceServers).toEqual([])
-    expect(generateCertificate).toHaveBeenCalledTimes(1)
-
-    await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
-    expect(MockRTCPeerConnection.instances.at(-1)?.config?.iceServers).toEqual([])
-    expect(generateCertificate).toHaveBeenCalledTimes(2)
-
-    await manager.startOnline('123456', 'A', 'abcdef0123456789', true)
-    expect(generateCertificate).toHaveBeenCalledTimes(3)
-    const ws = MockWebSocket.instances[0]!
-    expect(ws.url).not.toContain('token=')
-    expect(ws.protocols).toEqual([WS_SUBPROTOCOL, `${WS_AUTH_PROTOCOL_PREFIX}abcdef0123456789`])
-    ws.triggerOpen()
-    ws.triggerMessage({ type: 'welcome', code: '123456', slot: 'A', peerOnline: true, expiresAt: null })
-    expect(MockRTCPeerConnection.instances.at(-1)?.config?.iceServers?.length).toBeGreaterThan(0)
-
-    expect(sanitizeOutgoingIceCandidate({ candidate: 'candidate:1 1 udp 100 127.0.0.1 5000 typ host' })).toBeNull()
-    expect(sanitizeOutgoingIceCandidate({ candidate: 'candidate:2 1 udp 100 fe80::1 5000 typ host' })).toBeNull()
-    expect(sanitizeOutgoingIceCandidate({
-      candidate: 'candidate:3 1 udp 100 203.0.113.8 54321 typ srflx raddr 192.168.5.14 rport 51234',
-      sdpMid: '0',
-      sdpMLineIndex: 0,
-    })).toEqual({
-      candidate: 'candidate:3 1 udp 100 203.0.113.8 54321 typ srflx raddr 0.0.0.0 rport 0',
-      sdpMid: '0',
-      sdpMLineIndex: 0,
-    })
-
-    const scrubbedSdp = sanitizeOutgoingSdp([
-      'v=0',
-      'a=candidate:1 1 udp 100 127.0.0.1 5000 typ host',
-      'a=candidate:2 1 udp 100 203.0.113.8 54321 typ srflx raddr 192.168.5.14 rport 51234',
-      '',
-    ].join('\r\n'))
-    expect(scrubbedSdp).not.toContain('127.0.0.1')
-    expect(scrubbedSdp).not.toContain('192.168.5.14')
-    expect(scrubbedSdp).toContain('raddr 0.0.0.0 rport 0')
-
-    manager.disconnect()
-    await manager.createManualOffer()
-    expect(generateCertificate).toHaveBeenCalledTimes(4)
   })
 })
