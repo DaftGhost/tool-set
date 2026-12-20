@@ -116,3 +116,29 @@
   outline-offset: -4px;
   background: var(--color-primary-soft);
 }
+
+@utility scanner-overlay {
+  z-index: 50;
+}
+
+@utility scanner-card {
+  width: min(100%, 440px);
+}
+
+@utility scanner-video {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  background: var(--color-primary-deep);
+}
+
+@utility compact-qr-wrap {
+  width: 184px;
+  height: 184px;
+  flex-shrink: 0;
+
+  & svg {
+    width: 100%;
+    height: 100%;
+  }
+}

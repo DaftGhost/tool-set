@@ -2,6 +2,7 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { StrictMode } from 'react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { P2pTransferApp } from './App.tsx'
 
@@ -19,8 +20,29 @@ describe('P2pTransferApp', () => {
     expect(codeInput.value).toBe('482910')
 
     await userEvent.click(screen.getByRole('tab', { name: '无服务端手动配对' }))
-    expect(screen.getByRole('button', { name: '1. 生成邀请文本' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '2. 生成应答文本' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '1. 生成离线邀请码' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '2. 生成应答码' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '扫码识别邀请码' })).toBeInTheDocument()
+  })
+
+  it('opens manual mode from ?manualOffer query, clears URL query under StrictMode, and opens/closes QR scanner modal safely', async () => {
+    window.history.replaceState({}, '', '/tools/p2p-transfer/?manualOffer=P2P1:sampletoken')
+    render(
+      <StrictMode>
+        <P2pTransferApp copyText={async () => {}} />
+      </StrictMode>,
+    )
+
+    expect(screen.getByRole('tab', { name: '无服务端手动配对' })).toHaveAttribute('aria-selected', 'true')
+    expect((screen.getByLabelText('扫码或粘贴收到的邀请码') as HTMLTextAreaElement).value).toBe('P2P1:sampletoken')
+    expect(window.location.search).toBe('')
+
+    await userEvent.click(screen.getByRole('button', { name: '扫码识别邀请码' }))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '从图片/截图识别二维码' })).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: '关闭' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('renders unified timeline items and silent 6-char safety code when connected', () => {

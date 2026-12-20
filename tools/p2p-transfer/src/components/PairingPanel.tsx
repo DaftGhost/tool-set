@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ManualPairingSection } from './ManualPairingSection.tsx'
 import { QrCodeSvg } from './QrCodeSvg.tsx'
 
 export type PairingMode = 'online' | 'manual'
@@ -21,7 +22,9 @@ interface Props {
   onJoinRoom: (code: string) => void
   onCopyText: (text: string, label: string) => void
   manualOffer: string
+  manualOfferShareUrl: string
   manualAnswer: string
+  initialManualOffer: string
   onCreateManualOffer: () => void
   onAcceptManualOffer: (rawOffer: string) => void
   onApplyManualAnswer: (rawAnswer: string) => void
@@ -50,14 +53,14 @@ export function PairingPanel({
   onJoinRoom,
   onCopyText,
   manualOffer,
+  manualOfferShareUrl,
   manualAnswer,
+  initialManualOffer,
   onCreateManualOffer,
   onAcceptManualOffer,
   onApplyManualAnswer,
 }: Props) {
   const [joinCode, setJoinCode] = useState(initialJoinCode)
-  const [incomingOffer, setIncomingOffer] = useState('')
-  const [incomingAnswer, setIncomingAnswer] = useState('')
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -99,7 +102,7 @@ export function PairingPanel({
         <p className="text-ui text-muted">
           {mode === 'online'
             ? '仅配对阶段经过轻量信令服务器，消息与文件全程端到端直连。'
-            : '不经过任何服务器，直接复制粘贴原始握手文本建立局域网直连。'}
+            : '不经过任何服务器，使用紧凑二维码互扫或粘贴配对码直接建立直连。'}
         </p>
       </div>
 
@@ -211,101 +214,17 @@ export function PairingPanel({
           </section>
         </div>
       ) : (
-        <div className="pairing-grid gap-section">
-          <section className="grid content-start gap-3.5 rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-5" aria-labelledby="manual-offer-heading">
-            <div>
-              <h2 id="manual-offer-heading" className="text-section text-ink">发起方（设备 A）</h2>
-              <p className="mt-1 text-ui text-muted">第一步生成邀请文本发给对方；第三步粘贴对方返回的应答文本。</p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className="min-h-control rounded-control border border-primary bg-primary px-4 py-2 text-value font-semibold text-surface transition-colors enabled:hover:bg-primary-deep"
-                onClick={onCreateManualOffer}
-                disabled={busy}
-              >
-                {busy ? '正在收集地址…' : '1. 生成邀请文本'}
-              </button>
-              {manualOffer && (
-                <button
-                  type="button"
-                  className="min-h-control rounded-control border border-primary bg-primary-soft px-3.5 py-2 text-value font-semibold text-primary-deep transition-colors enabled:hover:bg-primary-soft-hover"
-                  onClick={() => onCopyText(manualOffer, '邀请文本')}
-                >
-                  复制邀请文本
-                </button>
-              )}
-            </div>
-            <textarea
-              aria-label="生成的邀请文本"
-              readOnly
-              value={manualOffer}
-              placeholder="点击“生成邀请文本”后在此显示原始 SDP JSON…"
-              className="manual-textarea w-full rounded-inset border border-line bg-surface-alt p-3 text-ink"
-            />
-            <label className="grid gap-1.5" htmlFor="manual-answer-input">
-              <span className="text-label font-semibold text-muted">3. 粘贴对方返回的应答文本</span>
-              <textarea
-                id="manual-answer-input"
-                value={incomingAnswer}
-                onChange={(event) => setIncomingAnswer(event.target.value)}
-                placeholder='在此粘贴 {"type":"answer","sdp":...}'
-                className="manual-textarea w-full rounded-inset border border-line bg-surface-alt p-3 text-ink"
-              />
-            </label>
-            <button
-              type="button"
-              className="min-h-control rounded-control border border-primary bg-surface px-4 py-2 text-value font-semibold text-primary-deep transition-colors enabled:hover:bg-primary-soft"
-              onClick={() => onApplyManualAnswer(incomingAnswer)}
-              disabled={busy || !manualOffer || !incomingAnswer.trim()}
-            >
-              完成配对
-            </button>
-          </section>
-
-          <section className="grid content-start gap-3.5 rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-5" aria-labelledby="manual-answer-heading">
-            <div>
-              <h2 id="manual-answer-heading" className="text-section text-ink">接收方（设备 B）</h2>
-              <p className="mt-1 text-ui text-muted">第二步粘贴发起方的邀请文本，生成应答文本后发回给发起方。</p>
-            </div>
-            <label className="grid gap-1.5" htmlFor="manual-offer-input">
-              <span className="text-label font-semibold text-muted">粘贴收到的邀请文本</span>
-              <textarea
-                id="manual-offer-input"
-                value={incomingOffer}
-                onChange={(event) => setIncomingOffer(event.target.value)}
-                placeholder='在此粘贴 {"type":"offer","sdp":...}'
-                className="manual-textarea w-full rounded-inset border border-line bg-surface-alt p-3 text-ink"
-              />
-            </label>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className="min-h-control rounded-control border border-primary bg-primary px-4 py-2 text-value font-semibold text-surface transition-colors enabled:hover:bg-primary-deep"
-                onClick={() => onAcceptManualOffer(incomingOffer)}
-                disabled={busy || !incomingOffer.trim()}
-              >
-                {busy ? '正在生成…' : '2. 生成应答文本'}
-              </button>
-              {manualAnswer && (
-                <button
-                  type="button"
-                  className="min-h-control rounded-control border border-primary bg-primary-soft px-3.5 py-2 text-value font-semibold text-primary-deep transition-colors enabled:hover:bg-primary-soft-hover"
-                  onClick={() => onCopyText(manualAnswer, '应答文本')}
-                >
-                  复制应答文本
-                </button>
-              )}
-            </div>
-            <textarea
-              aria-label="生成的应答文本"
-              readOnly
-              value={manualAnswer}
-              placeholder="点击“生成应答文本”后在此显示，发回给发起方即可…"
-              className="manual-textarea w-full rounded-inset border border-line bg-surface-alt p-3 text-ink"
-            />
-          </section>
-        </div>
+        <ManualPairingSection
+          busy={busy}
+          manualOffer={manualOffer}
+          manualOfferShareUrl={manualOfferShareUrl}
+          manualAnswer={manualAnswer}
+          initialManualOffer={initialManualOffer}
+          onCreateManualOffer={onCreateManualOffer}
+          onAcceptManualOffer={onAcceptManualOffer}
+          onApplyManualAnswer={onApplyManualAnswer}
+          onCopyText={onCopyText}
+        />
       )}
     </section>
   )

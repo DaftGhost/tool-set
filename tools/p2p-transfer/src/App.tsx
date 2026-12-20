@@ -8,6 +8,7 @@ import { SessionStatusBar } from './components/SessionStatusBar.tsx'
 import { TimelineFeed } from './components/TimelineFeed.tsx'
 import { TransferController } from './transfer/transferController.ts'
 import type { TimelineItem } from './transfer/transferController.ts'
+import { COMPACT_SDP_PREFIX } from './webrtc/compactSdp.ts'
 import { PeerConnectionManager } from './webrtc/peerConnectionManager.ts'
 import type { ConnectionPhase } from './webrtc/peerConnectionManager.ts'
 import { cancelRoom, createRoom, joinRoom, SignalingRequestError } from './webrtc/signalingClient.ts'
@@ -20,11 +21,31 @@ function readInitialJoinCode(): string {
   return /^\d{6}$/.test(raw) ? raw : ''
 }
 
+function readInitialManualOffer(): string {
+  if (typeof window === 'undefined') return ''
+  const raw = new URLSearchParams(window.location.search).get('manualOffer')?.trim() ?? ''
+  return raw.startsWith(COMPACT_SDP_PREFIX) ? raw : ''
+}
+
 function buildShareUrl(code: string): string {
   const url = new URL(window.location.href)
   url.search = ''
   url.hash = ''
   url.searchParams.set('code', code)
+  return url.toString()
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
+}
+
+function buildManualOfferUrl(token: string): string {
+  if (!token.startsWith(COMPACT_SDP_PREFIX) || typeof window === 'undefined') return ''
+  if (isLoopbackHost(window.location.hostname)) return ''
+  const url = new URL(window.location.href)
+  url.search = ''
+  url.hash = ''
+  url.searchParams.set('manualOffer', token)
   return url.toString()
 }
 
@@ -41,7 +62,8 @@ export function P2pTransferApp({
   initialItems = [],
   initialSafetyCode = null,
 }: P2pTransferAppProps) {
-  const [mode, setMode] = useState<PairingMode>('online')
+  const initialManualOffer = useMemo(() => readInitialManualOffer(), [])
+  const [mode, setMode] = useState<PairingMode>(() => initialManualOffer ? 'manual' : 'online')
   const [phase, setPhase] = useState<ConnectionPhase>(initialPhase)
   const [phaseDetail, setPhaseDetail] = useState('')
   const [busy, setBusy] = useState(false)
@@ -123,13 +145,43 @@ export function P2pTransferApp({
     transferRef.current = controller
     peerRef.current = manager
 
+    let cancelled = false
+    if (initialManualOffer) {
+      if (window.location.search.includes('manualOffer=')) {
+        const cleanUrl = new URL(window.location.href)
+        cleanUrl.searchParams.delete('manualOffer')
+        window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`)
+      }
+      if (typeof RTCPeerConnection !== 'undefined') {
+        setBusy(true)
+        setError('')
+        void manager.acceptManualOffer(initialManualOffer)
+          .then((answer) => {
+            if (!cancelled && peerRef.current === manager && answer) {
+              setManualAnswer(answer)
+            }
+          })
+          .catch((failure: unknown) => {
+            if (!cancelled && peerRef.current === manager) {
+              setError(failure instanceof Error ? failure.message : '解析邀请码失败。')
+            }
+          })
+          .finally(() => {
+            if (!cancelled && peerRef.current === manager) {
+              setBusy(false)
+            }
+          })
+      }
+    }
+
     return () => {
+      cancelled = true
       manager.disconnect()
       controller.dispose()
       peerRef.current = null
       transferRef.current = null
     }
-  }, [])
+  }, [initialManualOffer])
 
   async function handleCopy(text: string, label: string) {
     setError('')
@@ -298,6 +350,18 @@ export function P2pTransferApp({
         <PairingPanel
           mode={mode}
           onModeChange={(nextMode) => {
+            if (!hasConnectedInSession && nextMode !== mode) {
+              const creds = roomCredsRef.current
+              roomCredsRef.current = null
+              peerRef.current?.disconnect()
+              if (creds) void cancelRoom(creds.code, creds.peerToken)
+              setActiveRoom(null)
+              setSessionRoomCode(null)
+              setManualOffer('')
+              setManualAnswer('')
+              setPhase('idle')
+              setPhaseDetail('')
+            }
             setMode(nextMode)
             setError('')
             setNotice('')
@@ -311,7 +375,9 @@ export function P2pTransferApp({
           onJoinRoom={(code) => { void handleJoinRoom(code) }}
           onCopyText={(text, label) => { void handleCopy(text, label) }}
           manualOffer={manualOffer}
+          manualOfferShareUrl={buildManualOfferUrl(manualOffer)}
           manualAnswer={manualAnswer}
+          initialManualOffer={initialManualOffer}
           onCreateManualOffer={() => { void handleCreateManualOffer() }}
           onAcceptManualOffer={(raw) => { void handleAcceptManualOffer(raw) }}
           onApplyManualAnswer={(raw) => { void handleApplyManualAnswer(raw) }}

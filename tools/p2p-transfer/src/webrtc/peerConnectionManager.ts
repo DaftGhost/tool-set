@@ -1,3 +1,4 @@
+import { decodeManualPayload, encodeCompactSdp } from './compactSdp.ts'
 import { SignalingClient } from './signalingClient.ts'
 import { computeSafetyCode } from './safetyCode.ts'
 import type { PeerSlot, ServerSignalMessage, SignalDescriptionPayload, SignalIcePayload } from '../protocol/signalingTypes.ts'
@@ -146,12 +147,12 @@ export class PeerConnectionManager {
     const offer = await pc.createOffer()
     await pc.setLocalDescription(offer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
-    this.callbacks.onPhase('waiting-peer', '等待对方粘贴应答文本')
-    return JSON.stringify({ type: 'offer', sdp: pc.localDescription?.sdp ?? '' })
+    this.callbacks.onPhase('waiting-peer', '等待对方扫码或粘贴应答码')
+    return encodeCompactSdp('offer', pc.localDescription?.sdp ?? '')
   }
 
   async acceptManualOffer(rawOffer: string): Promise<string> {
-    const parsed = this.parseManualPayload(rawOffer, 'offer')
+    const parsed = decodeManualPayload(rawOffer, 'offer')
     this.cleanupSession()
     this.disposed = false
     this.mode = 'manual'
@@ -166,11 +167,11 @@ export class PeerConnectionManager {
     await pc.setLocalDescription(answer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
     this.callbacks.onPhase('connecting', '正在等待对方完成配对')
-    return JSON.stringify({ type: 'answer', sdp: pc.localDescription?.sdp ?? '' })
+    return encodeCompactSdp('answer', pc.localDescription?.sdp ?? '')
   }
 
   async applyManualAnswer(rawAnswer: string): Promise<void> {
-    const parsed = this.parseManualPayload(rawAnswer, 'answer')
+    const parsed = decodeManualPayload(rawAnswer, 'answer')
     if (!this.pc) throw new Error('请先生成邀请文本。')
     await this.pc.setRemoteDescription(parsed)
     this.callbacks.onPhase('connecting')
@@ -191,21 +192,6 @@ export class PeerConnectionManager {
     this.signaling = null
     this.cleanupSession()
     this.callbacks.onPhase('closed')
-  }
-
-  private parseManualPayload(raw: string, expectedType: 'offer' | 'answer'): RTCSessionDescriptionInit {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(raw.trim())
-    } catch {
-      throw new Error('握手文本格式无效，请确认完整复制了 JSON 内容。')
-    }
-    if (!parsed || typeof parsed !== 'object') throw new Error('握手文本内容为空。')
-    const record = parsed as Record<string, unknown>
-    if (record.type !== expectedType || typeof record.sdp !== 'string' || !record.sdp.includes('v=0')) {
-      throw new Error(expectedType === 'offer' ? '请输入有效的邀请文本（offer）。' : '请输入有效的应答文本（answer）。')
-    }
-    return { type: expectedType, sdp: record.sdp }
   }
 
   private async ensureCertificate(): Promise<void> {
