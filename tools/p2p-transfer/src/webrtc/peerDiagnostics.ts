@@ -1,6 +1,12 @@
 import { MANUAL_WAIT_TIMEOUT_MESSAGE } from './peerConnectionConfig.ts'
+import type { FailureHint } from './peerConnectionConfig.ts'
 
 export type FailureTrigger = 'wait-timeout' | 'connect-timeout' | 'ice-failed' | 'connection-failed'
+
+export interface PeerFailureDiagnosis {
+  message: string
+  hint?: FailureHint
+}
 
 export interface CandidateStat {
   address: string
@@ -14,8 +20,41 @@ export interface ObservedCandidates {
 
 interface PairStat {
   state: string
-  requestsSent: number
-  responsesReceived: number
+  requestsSent: number | null
+  responsesReceived: number | null
+}
+
+type CameraPermissionState = 'granted' | 'prompt' | 'denied' | 'unsupported'
+
+async function queryCameraPermissionState(): Promise<CameraPermissionState> {
+  if (typeof navigator === 'undefined' || typeof navigator.permissions?.query !== 'function') {
+    return 'unsupported'
+  }
+  try {
+    const status = await navigator.permissions.query({ name: 'camera' as PermissionName })
+    if (status.state === 'granted' || status.state === 'prompt' || status.state === 'denied') {
+      return status.state
+    }
+    return 'unsupported'
+  } catch {
+    return 'unsupported'
+  }
+}
+
+function buildLocalMdnsDiagnosis(
+  localSummary: string,
+  remoteSummary: string,
+  cameraState: CameraPermissionState,
+): PeerFailureDiagnosis {
+  if (cameraState === 'granted') {
+    return {
+      message: `直连未成功：本机浏览器仍将局域网 IP 隐藏为 .local（本机：${localSummary}；对方：${remoteSummary}）。请检查浏览器 WebRTC 本地 IP 隐藏设置/隐私扩展，或开启 VPN“绕过局域网”后重试。`,
+    }
+  }
+  return {
+    message: `直连未成功：本机浏览器当前将局域网 IP 隐藏为 .local（本机：${localSummary}；对方：${remoteSummary}）。若两台设备在同一局域网，请开启 VPN“绕过局域网”，或授予本站持久摄像头权限（不要选“仅此次允许”）以放开局域网 IP 后重试。`,
+    hint: 'grant-camera-for-lan-ip',
+  }
 }
 
 function isUsableAddress(address: string): boolean {
@@ -177,17 +216,18 @@ function formatCandidateSummary(list: CandidateStat[]): string {
   return parts.join('、')
 }
 
-export async function diagnosePeerFailure(
+export async function diagnosePeerFailureDetailed(
   pc: RTCPeerConnection | null,
   opts: {
     mode: 'online' | 'manual'
     slot: 'A' | 'B'
     trigger: FailureTrigger
     observed?: ObservedCandidates
+    cameraPermission?: CameraPermissionState
   },
-): Promise<string> {
+): Promise<PeerFailureDiagnosis> {
   if (opts.trigger === 'wait-timeout') {
-    return MANUAL_WAIT_TIMEOUT_MESSAGE
+    return { message: MANUAL_WAIT_TIMEOUT_MESSAGE }
   }
 
   const statsLocal: CandidateStat[] = []
@@ -212,8 +252,8 @@ export async function diagnosePeerFailure(
         } else if (entry.type === 'candidate-pair') {
           pairs.push({
             state: String(entry.state ?? ''),
-            requestsSent: Number(entry.requestsSent ?? 0),
-            responsesReceived: Number(entry.responsesReceived ?? 0),
+            requestsSent: typeof entry.requestsSent === 'number' ? entry.requestsSent : null,
+            responsesReceived: typeof entry.responsesReceived === 'number' ? entry.responsesReceived : null,
           })
         }
       })
@@ -226,7 +266,7 @@ export async function diagnosePeerFailure(
     || pc?.iceConnectionState === 'completed'
     || pairs.some((pair) => pair.state === 'succeeded')
   if (iceSucceeded) {
-    return '网络直连路径已打通，但端到端加密通道（DTLS/SCTP）握手失败，请重试。'
+    return { message: '网络直连路径已打通，但端到端加密通道（DTLS/SCTP）握手失败，请重试。' }
   }
 
   const allLocal = mergeCandidates(
@@ -243,49 +283,86 @@ export async function diagnosePeerFailure(
   const remoteSummary = formatCandidateSummary(allRemote)
 
   if (allLocal.length === 0) {
-    return '未能获取本机可用网络地址（本机候选 0 个），请检查网络连接或浏览器 WebRTC 隐私设置/扩展。'
+    return { message: '未能获取本机可用网络地址（本机候选 0 个），请检查网络连接或浏览器 WebRTC 隐私设置/扩展。' }
   }
   if (allRemote.length === 0) {
-    if (opts.mode === 'manual' && opts.slot === 'B') return MANUAL_WAIT_TIMEOUT_MESSAGE
-    return `确实未收到对方的任何网络候选地址（本机：${localSummary}；收到对方：0 个）。请检查对方浏览器的 WebRTC 隐私设置/扩展或网络连接。`
+    if (opts.mode === 'manual' && opts.slot === 'B') return { message: MANUAL_WAIT_TIMEOUT_MESSAGE }
+    return { message: `确实未收到对方的任何网络候选地址（本机：${localSummary}；收到对方：0 个）。请检查对方浏览器的 WebRTC 隐私设置/扩展或网络连接。` }
   }
 
   const remoteOnlyMdns = allRemote.every((c) => classifyIpFamily(c.address) === 'mdns')
   const remoteHasSrflx = allRemote.some((c) => c.candidateType === 'srflx')
   const familyMismatch = hasIpFamilyMismatch(allLocal, allRemote)
+  const localHasMdns = allLocal.some((c) => classifyIpFamily(c.address) === 'mdns')
+  const localHasPrivateIpv4 = allLocal.some((c) => privateIpv4Prefix(c.address) !== null)
+  const remoteHasLanCandidate = allRemote.some((c) => privateIpv4Prefix(c.address) !== null || classifyIpFamily(c.address) === 'mdns')
+  const localConcealingLan = localHasMdns && !localHasPrivateIpv4 && remoteHasLanCandidate
+
+  const resolveLocalMdns = async () => {
+    const cameraState = opts.cameraPermission ?? await queryCameraPermissionState()
+    return buildLocalMdnsDiagnosis(localSummary, remoteSummary, cameraState)
+  }
 
   if (statsRemote.length === 0 && pairs.length === 0) {
     if (remoteOnlyMdns) {
-      return `已收到对方的局域网 mDNS 地址（${remoteSummary}），但本机未能解析为 IP（本机：${localSummary}）。请检查跨设备 mDNS（UDP 5353）、路由器组播隔离或代理设置。`
+      return { message: `已收到对方的局域网 mDNS 地址（${remoteSummary}），但本机未能解析为 IP（本机：${localSummary}）。请检查跨设备 mDNS（UDP 5353）、路由器组播隔离或代理设置。` }
     }
     if (familyMismatch) {
-      return `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），未能形成候选对。请确保两台设备连接到同一 Wi-Fi。`
+      return { message: `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），未能形成候选对。请确保两台设备连接到同一 Wi-Fi。` }
     }
-    return `已收到对方网络地址（${remoteSummary}），但浏览器未能建立任何候选对（本机：${localSummary}）。请检查浏览器 WebRTC 策略或代理设置。`
+    if (localConcealingLan) return resolveLocalMdns()
+    return { message: `已收到对方网络地址（${remoteSummary}），但浏览器未能建立任何候选对（本机：${localSummary}）。请检查浏览器 WebRTC 策略或代理设置。` }
   }
 
-  const totalRequestsSent = pairs.reduce((sum, pair) => sum + pair.requestsSent, 0)
-  const totalResponsesReceived = pairs.reduce((sum, pair) => sum + pair.responsesReceived, 0)
+  const hasRequestStats = pairs.some((pair) => pair.requestsSent !== null)
+  const totalRequestsSent = pairs.reduce((sum, pair) => sum + (pair.requestsSent ?? 0), 0)
+  const totalResponsesReceived = pairs.reduce((sum, pair) => sum + (pair.responsesReceived ?? 0), 0)
+
+  if (pairs.length === 0 || !hasRequestStats) {
+    if (localConcealingLan) return resolveLocalMdns()
+    if (sharesPrivateSubnet(allLocal, allRemote)) {
+      return { message: `双方已在同一局域网，但点对点直连探测均未得到响应（本机：${localSummary}；对方：${remoteSummary}）。请检查是否开启了 VPN/代理（TUN 接管局域网流量）或路由器 AP 隔离。` }
+    }
+    if (remoteHasSrflx) {
+      return { message: `点对点直连未能建立（本机：${localSummary}；对方：${remoteSummary}），当前网络防火墙或 NAT 拦截了点对点流量（未配置中继服务器）。请切换到同一局域网后重试。` }
+    }
+    return { message: `向对方局域网地址建连失败（本机：${localSummary}；对方：${remoteSummary}），请确认双方在同一局域网（未开启 AP 隔离）且对方未关闭等待页。` }
+  }
 
   if (totalRequestsSent === 0) {
     if (remoteOnlyMdns) {
-      return `对方仅提供了局域网 mDNS 地址（${remoteSummary}）且本机无法解析，探测包未能发出（本机：${localSummary}）。请检查系统防火墙/mDNS 服务或代理设置。`
+      return { message: `对方仅提供了局域网 mDNS 地址（${remoteSummary}）且本机无法解析，探测包未能发出（本机：${localSummary}）。请检查系统防火墙/mDNS 服务或代理设置。` }
     }
     if (familyMismatch) {
-      return `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），探测包未能发出。请确保两台设备连接到同一 Wi-Fi。`
+      return { message: `双方网络地址族不兼容（本机：${localSummary}；对方：${remoteSummary}），探测包未能发出。请确保两台设备连接到同一 Wi-Fi。` }
     }
-    return `本机未能发出直连探测包（本机：${localSummary}；对方：${remoteSummary}），请检查系统防火墙或代理软件是否拦截了本地 UDP 流量。`
+    if (localConcealingLan) return resolveLocalMdns()
+    return { message: `本机未能发出直连探测包（本机：${localSummary}；对方：${remoteSummary}），请检查系统防火墙或代理软件是否拦截了本地 UDP 流量。` }
   }
 
   if (totalResponsesReceived === 0) {
     if (sharesPrivateSubnet(allLocal, allRemote)) {
-      return `双方已在同一局域网，但向对方发送 ${totalRequestsSent} 次直连探测均无响应（本机：${localSummary}；对方：${remoteSummary}）。请检查是否开启了 VPN/代理（TUN 接管局域网流量）或路由器 AP 隔离。`
+      return { message: `双方已在同一局域网，但向对方发送 ${totalRequestsSent} 次直连探测均无响应（本机：${localSummary}；对方：${remoteSummary}）。请检查是否开启了 VPN/代理（TUN 接管局域网流量）或路由器 AP 隔离。` }
     }
+    if (localConcealingLan) return resolveLocalMdns()
     if (remoteHasSrflx) {
-      return `已向对方发送 ${totalRequestsSent} 次直连探测均无响应（本机：${localSummary}；对方：${remoteSummary}），当前网络防火墙或 NAT 拦截了点对点流量（未配置中继服务器）。请切换到同一局域网后重试。`
+      return { message: `已向对方发送 ${totalRequestsSent} 次直连探测均无响应（本机：${localSummary}；对方：${remoteSummary}），当前网络防火墙或 NAT 拦截了点对点流量（未配置中继服务器）。请切换到同一局域网后重试。` }
     }
-    return `已向对方局域网地址发送 ${totalRequestsSent} 次探测均无响应（本机：${localSummary}；对方：${remoteSummary}），数据包未能到达对方主机。请确认双方在同一局域网（未开启 AP 隔离）且对方未关闭等待页。`
+    return { message: `已向对方局域网地址发送 ${totalRequestsSent} 次探测均无响应（本机：${localSummary}；对方：${remoteSummary}），数据包未能到达对方主机。请确认双方在同一局域网（未开启 AP 隔离）且对方未关闭等待页。` }
   }
 
-  return `已收到对方探测响应，但双向直连路径协商失败（本机：${localSummary}；对方：${remoteSummary}，可能被单向防火墙或对称型 NAT 拦截）。请切换到同一局域网后重试。`
+  return { message: `已收到对方探测响应，但双向直连路径协商失败（本机：${localSummary}；对方：${remoteSummary}，可能被单向防火墙或对称型 NAT 拦截）。请切换到同一局域网后重试。` }
+}
+
+export async function diagnosePeerFailure(
+  pc: RTCPeerConnection | null,
+  opts: {
+    mode: 'online' | 'manual'
+    slot: 'A' | 'B'
+    trigger: FailureTrigger
+    observed?: ObservedCandidates
+    cameraPermission?: CameraPermissionState
+  },
+): Promise<string> {
+  return (await diagnosePeerFailureDetailed(pc, opts)).message
 }

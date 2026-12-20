@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserClipboard } from '../../../shared/browser-clipboard/browserClipboard.ts'
 import { HomeOrb } from '../../../shared/home-orb/HomeOrb.tsx'
 import { ComposerBar } from './components/ComposerBar.tsx'
+import { LanIpHintBanner } from './components/LanIpHintBanner.tsx'
 import { PairingPanel } from './components/PairingPanel.tsx'
 import type { ActiveRoomView, PairingMode } from './components/PairingPanel.tsx'
 import { QrScannerModal } from './components/QrScannerModal.tsx'
@@ -11,7 +12,7 @@ import { TransferController } from './transfer/transferController.ts'
 import type { TimelineItem } from './transfer/transferController.ts'
 import { COMPACT_SDP_PREFIX, inspectScannedPayload } from './webrtc/compactSdp.ts'
 import { isWebRtcAvailable, PeerConnectionManager, WEBRTC_UNAVAILABLE_MESSAGE } from './webrtc/peerConnectionManager.ts'
-import type { ConnectionPhase } from './webrtc/peerConnectionManager.ts'
+import type { ConnectionPhase, FailureHint } from './webrtc/peerConnectionManager.ts'
 import { cancelRoom, createRoom, joinRoom, SignalingRequestError } from './webrtc/signalingClient.ts'
 
 const clipboard = new BrowserClipboard()
@@ -72,6 +73,7 @@ export function P2pTransferApp({
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [failureHint, setFailureHint] = useState<FailureHint | null>(null)
   const [activeRoom, setActiveRoom] = useState<ActiveRoomView | null>(null)
   const [sessionRoomCode, setSessionRoomCode] = useState<string | null>(null)
   const [hasConnectedInSession, setHasConnectedInSession] = useState(initialPhase === 'connected')
@@ -117,7 +119,7 @@ export function P2pTransferApp({
     )
 
     const manager = new PeerConnectionManager({
-      onPhase: (nextPhase, detail) => {
+      onPhase: (nextPhase, detail, hint) => {
         setPhase(nextPhase)
         setPhaseDetail(detail ?? '')
         if (nextPhase === 'closed') {
@@ -127,13 +129,18 @@ export function P2pTransferApp({
           setHasConnectedInSession(false)
           setRttMs(null)
           setSafetyCode(null)
+          setFailureHint(null)
         } else if (nextPhase === 'connected') {
           setError('')
+          setFailureHint(null)
           setActiveRoom(null)
           setLinkJoinCode('')
           setHasConnectedInSession(true)
-        } else if (nextPhase === 'failed' && detail) {
-          setError(detail)
+        } else if (nextPhase === 'waiting-peer' || nextPhase === 'connecting') {
+          setFailureHint(null)
+        } else if (nextPhase === 'failed') {
+          setFailureHint(hint ?? null)
+          if (detail) setError(detail)
         }
       },
       onChannelOpen: (isReconnect) => controller.handleChannelOpen(isReconnect),
@@ -212,6 +219,7 @@ export function P2pTransferApp({
     }
     setBusy(true)
     setError('')
+    setFailureHint(null)
     setNotice('')
     try {
       const created = await createRoom()
@@ -237,6 +245,7 @@ export function P2pTransferApp({
     }
     setBusy(true)
     setError('')
+    setFailureHint(null)
     setNotice('')
     try {
       const joined = await joinRoom(code)
@@ -260,6 +269,7 @@ export function P2pTransferApp({
     setManualOffer('')
     setManualAnswer('')
     setScanPrompt(null)
+    setFailureHint(null)
     setNotice('已断开连接。')
   }
 
@@ -271,6 +281,7 @@ export function P2pTransferApp({
     setPhase('idle')
     setPhaseDetail('')
     setError('')
+    setFailureHint(null)
     setNotice('')
   }
 
@@ -278,6 +289,7 @@ export function P2pTransferApp({
     releasePendingRoom()
     setBusy(true)
     setError('')
+    setFailureHint(null)
     setNotice('')
     setManualAnswer('')
     try {
@@ -294,6 +306,7 @@ export function P2pTransferApp({
     releasePendingRoom()
     setBusy(true)
     setError('')
+    setFailureHint(null)
     setNotice('')
     setManualOffer('')
     try {
@@ -309,6 +322,7 @@ export function P2pTransferApp({
   async function handleApplyManualAnswer(rawAnswer: string) {
     setBusy(true)
     setError('')
+    setFailureHint(null)
     setNotice('')
     try {
       await peerRef.current?.applyManualAnswer(rawAnswer)
@@ -374,6 +388,17 @@ export function P2pTransferApp({
         )}
       </div>
 
+      {!inSession && failureHint === 'grant-camera-for-lan-ip' && (
+        <LanIpHintBanner
+          onGranted={(message) => {
+            setFailureHint(null)
+            setError('')
+            setNotice(message)
+          }}
+          onError={(message) => setError(message)}
+        />
+      )}
+
       {inSession ? (
         <div
           className={`grid gap-3.5 rounded-panel transition-colors ${dragActive ? 'drop-active p-2' : ''}`}
@@ -429,6 +454,7 @@ export function P2pTransferApp({
             }
             setMode(nextMode)
             setError('')
+            setFailureHint(null)
             setNotice('')
           }}
           activeRoom={activeRoom}

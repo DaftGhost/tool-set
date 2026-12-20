@@ -19,8 +19,8 @@ import {
   waitForIceGathering,
   WEBRTC_UNAVAILABLE_MESSAGE,
 } from './peerConnectionConfig.ts'
-import type { ConnectionPhase, PeerCallbacks } from './peerConnectionConfig.ts'
-import { CandidateTracker, diagnosePeerFailure } from './peerDiagnostics.ts'
+import type { ConnectionPhase, FailureHint, PeerCallbacks } from './peerConnectionConfig.ts'
+import { CandidateTracker, diagnosePeerFailureDetailed } from './peerDiagnostics.ts'
 import type { FailureTrigger } from './peerDiagnostics.ts'
 import { SignalingClient } from './signalingClient.ts'
 import { computeSafetyCode } from './safetyCode.ts'
@@ -32,7 +32,7 @@ export {
   MANUAL_WAIT_TIMEOUT_MESSAGE,
   WEBRTC_UNAVAILABLE_MESSAGE,
 }
-export type { ConnectionPhase, PeerCallbacks }
+export type { ConnectionPhase, FailureHint, PeerCallbacks }
 
 export class PeerConnectionManager {
   private readonly callbacks: PeerCallbacks
@@ -493,14 +493,14 @@ export class PeerConnectionManager {
     if (targetPc && this.pc !== targetPc) return
     this.failureReported = true
     this.clearConnectTimeout()
-    const detail = await diagnosePeerFailure(targetPc, {
+    const diagnosis = await diagnosePeerFailureDetailed(targetPc, {
       mode: this.mode,
       slot: this.slot,
       trigger,
       observed: this.candidates.snapshot(),
     })
     if (this.disposed || (targetPc && this.pc !== targetPc) || this.isChannelOpen()) return
-    this.callbacks.onPhase('failed', detail)
+    this.callbacks.onPhase('failed', diagnosis.message, diagnosis.hint)
   }
 
   private clearConnectTimeout(): void {

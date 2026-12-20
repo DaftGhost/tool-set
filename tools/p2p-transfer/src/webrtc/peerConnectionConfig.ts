@@ -7,8 +7,10 @@ export type ConnectionPhase =
   | 'failed'
   | 'closed'
 
+export type FailureHint = 'grant-camera-for-lan-ip'
+
 export interface PeerCallbacks {
-  onPhase(phase: ConnectionPhase, detail?: string): void
+  onPhase(phase: ConnectionPhase, detail?: string, hint?: FailureHint): void
   onChannelOpen(isReconnect: boolean): void
   onChannelClose(): void
   onChannelMessage(data: string | ArrayBuffer): void

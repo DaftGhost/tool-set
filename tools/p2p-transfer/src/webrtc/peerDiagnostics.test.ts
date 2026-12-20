@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MANUAL_WAIT_TIMEOUT_MESSAGE } from './peerConnectionConfig.ts'
-import { CandidateTracker, diagnosePeerFailure, parseCandidateLine } from './peerDiagnostics.ts'
+import { CandidateTracker, diagnosePeerFailure, diagnosePeerFailureDetailed, parseCandidateLine } from './peerDiagnostics.ts'
 
 function createMockPc(opts: {
   stats?: Array<Record<string, unknown>>
@@ -206,5 +206,97 @@ describe('diagnosePeerFailure', () => {
     })
     const result = await diagnosePeerFailure(pc, { mode: 'manual', slot: 'A', trigger: 'ice-failed' })
     expect(result).toContain('对称型 NAT')
+  })
+
+  it('does not falsely report zero probes sent when Firefox omits requestsSent or Chrome prunes pairs', async () => {
+    const firefoxPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' },
+        { type: 'remote-candidate', address: '192.168.5.3', candidateType: 'host' },
+        { type: 'candidate-pair', state: 'failed' },
+      ],
+    })
+    const firefoxResult = await diagnosePeerFailureDetailed(firefoxPc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+    })
+    expect(firefoxResult.message).not.toContain('未能发出直连探测包')
+    expect(firefoxResult.message).toContain('双方已在同一局域网')
+
+    const prunedPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' },
+        { type: 'remote-candidate', address: '203.0.113.8', candidateType: 'srflx' },
+      ],
+    })
+    const prunedResult = await diagnosePeerFailureDetailed(prunedPc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+    })
+    expect(prunedResult.message).not.toContain('未能发出直连探测包')
+    expect(prunedResult.hint).toBeUndefined()
+  })
+
+  it('triggers persistent camera hint only when local LAN IP is hidden as .local, remote has LAN candidate, and camera is not granted', async () => {
+    const pc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '27.102.134.48', candidateType: 'srflx' },
+        { type: 'remote-candidate', address: '192.168.5.3', candidateType: 'host' },
+        { type: 'remote-candidate', address: '14.137.229.61', candidateType: 'srflx' },
+        { type: 'candidate-pair', state: 'failed' },
+      ],
+    })
+    const observed = {
+      local: [
+        { address: '550e8400-e29b-41d4-a716-446655440000.local', candidateType: 'host' },
+        { address: '27.102.134.48', candidateType: 'srflx' },
+      ],
+      remote: [
+        { address: '192.168.5.3', candidateType: 'host' },
+        { address: '14.137.229.61', candidateType: 'srflx' },
+      ],
+    }
+
+    const promptResult = await diagnosePeerFailureDetailed(pc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+      observed,
+      cameraPermission: 'prompt',
+    })
+    expect(promptResult.hint).toBe('grant-camera-for-lan-ip')
+    expect(promptResult.message).toContain('不要选“仅此次允许”')
+    expect(promptResult.message).not.toContain('未能发出直连探测包')
+
+    const grantedResult = await diagnosePeerFailureDetailed(pc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+      observed,
+      cameraPermission: 'granted',
+    })
+    expect(grantedResult.hint).toBeUndefined()
+    expect(grantedResult.message).toContain('隐私扩展')
+
+    const publicOnlyPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '27.102.134.48', candidateType: 'srflx' },
+        { type: 'remote-candidate', address: '14.137.229.61', candidateType: 'srflx' },
+        { type: 'candidate-pair', state: 'failed' },
+      ],
+    })
+    const publicOnlyRemoteResult = await diagnosePeerFailureDetailed(publicOnlyPc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+      observed: {
+        local: observed.local,
+        remote: [{ address: '14.137.229.61', candidateType: 'srflx' }],
+      },
+      cameraPermission: 'prompt',
+    })
+    expect(publicOnlyRemoteResult.hint).toBeUndefined()
   })
 })
