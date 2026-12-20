@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { PeerConnectionManager, WEBRTC_UNAVAILABLE_MESSAGE } from './peerConnectionManager.ts'
+import {
+  MANUAL_CONNECT_TIMEOUT_MESSAGE,
+  MANUAL_WAIT_TIMEOUT_MESSAGE,
+  PeerConnectionManager,
+  WEBRTC_UNAVAILABLE_MESSAGE,
+} from './peerConnectionManager.ts'
 import type { ConnectionPhase } from './peerConnectionManager.ts'
 import { SignalingClient } from './signalingClient.ts'
 import type { ServerSignalMessage } from '../protocol/signalingTypes.ts'
@@ -106,7 +111,35 @@ afterEach(() => {
 })
 
 describe('PeerConnectionManager and SignalingClient', () => {
-  it('does not time out manual answerer while waiting for initiator to paste answer', async () => {
+  it('allows manual answerer to wait past 2 minutes while ICE checks before timing out at 3 minutes', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
+    const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
+    const manager = new PeerConnectionManager({
+      onPhase: (phase, detail) => events.push({ phase, detail }),
+      onChannelOpen: () => {},
+      onChannelClose: () => {},
+      onChannelMessage: () => {},
+      onSafetyCode: () => {},
+      onRtt: () => {},
+      onPeerOnline: () => {},
+    })
+
+    const answerJson = await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
+    expect(JSON.parse(answerJson).type).toBe('answer')
+
+    const pc = MockRTCPeerConnection.instances[0]!
+    pc.iceConnectionState = 'checking'
+    pc.oniceconnectionstatechange?.()
+
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(events.some((e) => e.phase === 'failed')).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(60_001)
+    expect(events.at(-1)).toEqual({ phase: 'failed', detail: MANUAL_WAIT_TIMEOUT_MESSAGE })
+  })
+
+  it('connects manual answerer when data channel opens late without firing wait timeout', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
     const phases: ConnectionPhase[] = []
@@ -120,18 +153,46 @@ describe('PeerConnectionManager and SignalingClient', () => {
       onPeerOnline: () => {},
     })
 
-    const answerJson = await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
-    expect(JSON.parse(answerJson).type).toBe('answer')
-
-    await vi.advanceTimersByTimeAsync(20_000)
-    expect(phases).not.toContain('failed')
-
-    // Once real ICE checking starts, the 15s timeout applies.
+    await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
     const pc = MockRTCPeerConnection.instances[0]!
     pc.iceConnectionState = 'checking'
     pc.oniceconnectionstatechange?.()
+
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(phases).not.toContain('failed')
+
+    const channel = new MockDataChannel()
+    channel.readyState = 'open'
+    pc.ondatachannel?.({ channel })
+    channel.onopen?.()
+    expect(phases).toContain('connected')
+
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(phases).not.toContain('failed')
+  })
+
+  it('uses a 30s timeout and manual failure copy on initiator after applyManualAnswer', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
+    const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
+    const manager = new PeerConnectionManager({
+      onPhase: (phase, detail) => events.push({ phase, detail }),
+      onChannelOpen: () => {},
+      onChannelClose: () => {},
+      onChannelMessage: () => {},
+      onSafetyCode: () => {},
+      onRtt: () => {},
+      onPeerOnline: () => {},
+    })
+
+    await manager.createManualOffer()
+    await manager.applyManualAnswer(JSON.stringify({ type: 'answer', sdp: 'v=0\r\nm=application 9' }))
+
     await vi.advanceTimersByTimeAsync(15_001)
-    expect(phases).toContain('failed')
+    expect(events.some((e) => e.phase === 'failed')).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(events.at(-1)).toEqual({ phase: 'failed', detail: MANUAL_CONNECT_TIMEOUT_MESSAGE })
   })
 
   it('recreates B peer connection on fresh offer and enforces impolite collision handling on A', async () => {

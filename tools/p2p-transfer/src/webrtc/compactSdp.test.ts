@@ -70,11 +70,14 @@ describe('compactSdp', () => {
     const decodedAnswer = decodeManualPayload(answerToken, 'answer')
 
     expect(decodedOffer.type).toBe('offer')
+    expect(decodedOffer.sdp).toContain('a=ice-options:trickle')
+    expect(decodedOffer.sdp).not.toContain('a=end-of-candidates')
     expect(decodedOffer.sdp).toContain('192.168.1.42 54321 typ host')
     expect(decodedOffer.sdp).toContain('550e8400-e29b-41d4-a716-446655440000.local 54322 typ host')
     expect(decodedOffer.sdp).toContain('a=setup:actpass')
 
     expect(decodedAnswer.type).toBe('answer')
+    expect(decodedAnswer.sdp).toContain('a=end-of-candidates')
     expect(decodedAnswer.sdp).toContain('203.0.113.8 61234 typ srflx')
     expect(decodedAnswer.sdp).toContain('2001:db8:0:0:0:0:0:1 61235 typ host')
     expect(decodedAnswer.sdp).toContain('a=setup:active')
@@ -97,7 +100,9 @@ describe('compactSdp', () => {
     const shareUrl = `https://example.com/tools/p2p-transfer/?manualOffer=${encodeURIComponent(compact)}`
 
     expect(decodeManualPayload(shareUrl, 'offer').sdp).toContain('10.0.0.5 40000 typ host')
-    expect(decodeManualPayload(JSON.stringify({ type: 'offer', sdp: offerSdp }), 'offer').type).toBe('offer')
+    const legacyOffer = decodeManualPayload(JSON.stringify({ type: 'offer', sdp: offerSdp }), 'offer')
+    expect(legacyOffer.type).toBe('offer')
+    expect(legacyOffer.sdp).not.toContain('a=end-of-candidates')
 
     expect(() => decodeManualPayload(compact, 'answer')).toThrow()
     expect(() => decodeManualPayload('P2P1:!!!', 'offer')).toThrow()

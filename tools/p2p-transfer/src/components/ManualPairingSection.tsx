@@ -77,7 +77,7 @@ export function ManualPairingSection({
   onCopyText,
   onResetManual,
 }: Props) {
-  const stage: 'idle' | 'offering' | 'answering' | 'connecting' | 'failed' = manualOffer && manualStatus === 'failed'
+  const stage: 'idle' | 'offering' | 'answering' | 'connecting' | 'failed' = (manualOffer || manualAnswer) && manualStatus === 'failed'
     ? 'failed'
     : manualOffer && manualStatus === 'connecting'
       ? 'connecting'
@@ -103,7 +103,7 @@ export function ManualPairingSection({
           </h2>
           <p className="mt-1.5 text-ui text-muted">
             {stage === 'failed'
-              ? '请检查上方提示，确认两台设备处于同一网络后重新发起。'
+              ? '请查看上方提示，点击下方按钮重新发起离线连接。'
               : '已识别回执二维码，正在与对方设备完成加密握手。'}
           </p>
         </div>

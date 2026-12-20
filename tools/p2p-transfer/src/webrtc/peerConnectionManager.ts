@@ -1,62 +1,31 @@
 import { decodeManualPayload, encodeCompactSdp } from './compactSdp.ts'
+import {
+  CONNECT_TIMEOUT_MS,
+  HEARTBEAT_INTERVAL_MS,
+  isWebRtcAvailable,
+  MANUAL_CONNECT_TIMEOUT_MESSAGE,
+  MANUAL_CONNECT_TIMEOUT_MS,
+  MANUAL_GATHER_TIMEOUT_MS,
+  MANUAL_WAIT_TIMEOUT_MESSAGE,
+  MANUAL_WAIT_TIMEOUT_MS,
+  MAX_MISSED_PONGS,
+  NAT_FAIL_MESSAGE,
+  RTC_CONFIG,
+  waitForIceGathering,
+  WEBRTC_UNAVAILABLE_MESSAGE,
+} from './peerConnectionConfig.ts'
+import type { ConnectionPhase, PeerCallbacks } from './peerConnectionConfig.ts'
 import { SignalingClient } from './signalingClient.ts'
 import { computeSafetyCode } from './safetyCode.ts'
 import type { PeerSlot, ServerSignalMessage, SignalDescriptionPayload, SignalIcePayload } from '../protocol/signalingTypes.ts'
 
-export type ConnectionPhase =
-  | 'idle'
-  | 'waiting-peer'
-  | 'connecting'
-  | 'connected'
-  | 'reconnecting'
-  | 'failed'
-  | 'closed'
-
-export interface PeerCallbacks {
-  onPhase(phase: ConnectionPhase, detail?: string): void
-  onChannelOpen(isReconnect: boolean): void
-  onChannelClose(): void
-  onChannelMessage(data: string | ArrayBuffer): void
-  onSafetyCode(code: string | null): void
-  onRtt(rttMs: number | null): void
-  onPeerOnline(online: boolean): void
+export {
+  isWebRtcAvailable,
+  MANUAL_CONNECT_TIMEOUT_MESSAGE,
+  MANUAL_WAIT_TIMEOUT_MESSAGE,
+  WEBRTC_UNAVAILABLE_MESSAGE,
 }
-
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:stun.l.google.com:19302' },
-  ],
-}
-
-const CONNECT_TIMEOUT_MS = 15_000
-const HEARTBEAT_INTERVAL_MS = 10_000
-const MAX_MISSED_PONGS = 2
-const MANUAL_GATHER_TIMEOUT_MS = 4_000
-
-const NAT_FAIL_MESSAGE = '当前网络环境限制了点对点直连（未配置中继服务器）。建议切换到同一 Wi-Fi / 局域网或更换网络后重试。'
-
-export const WEBRTC_UNAVAILABLE_MESSAGE = '当前浏览器的 WebRTC 已被禁用或不受支持（常见原因：防 WebRTC 泄漏/隐私扩展拦截）。请为本站放行或临时关闭相关扩展后重试。'
-
-export function isWebRtcAvailable(): boolean {
-  return typeof RTCPeerConnection === 'function'
-}
-
-function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve()
-  return new Promise((resolve) => {
-    const finish = () => {
-      window.clearTimeout(timer)
-      pc.removeEventListener('icegatheringstatechange', onStateChange)
-      resolve()
-    }
-    const onStateChange = () => {
-      if (pc.iceGatheringState === 'complete') finish()
-    }
-    const timer = window.setTimeout(finish, timeoutMs)
-    pc.addEventListener('icegatheringstatechange', onStateChange)
-  })
-}
+export type { ConnectionPhase, PeerCallbacks }
 
 export class PeerConnectionManager {
   private readonly callbacks: PeerCallbacks
@@ -176,6 +145,7 @@ export class PeerConnectionManager {
     await pc.setLocalDescription(answer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
     this.callbacks.onPhase('connecting', '正在等待对方完成配对')
+    this.startConnectTimeout(MANUAL_WAIT_TIMEOUT_MS, MANUAL_WAIT_TIMEOUT_MESSAGE)
     return encodeCompactSdp('answer', pc.localDescription?.sdp ?? '')
   }
 
@@ -184,7 +154,7 @@ export class PeerConnectionManager {
     if (!this.pc) throw new Error('请先生成邀请文本。')
     await this.pc.setRemoteDescription(parsed)
     this.callbacks.onPhase('connecting')
-    this.startConnectTimeout()
+    this.startConnectTimeout(MANUAL_CONNECT_TIMEOUT_MS, MANUAL_CONNECT_TIMEOUT_MESSAGE)
     await this.refreshSafetyCode()
   }
 
@@ -266,15 +236,13 @@ export class PeerConnectionManager {
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc || this.disposed) return
       const state = pc.iceConnectionState
-      if (state === 'checking' && this.mode === 'manual' && !this.hasConnectedOnce) {
-        this.startConnectTimeout()
-      } else if (state === 'disconnected' || state === 'failed') {
+      if (state === 'disconnected' || state === 'failed') {
         if (this.hasConnectedOnce && this.mode === 'online') {
           this.callbacks.onPhase('reconnecting', '网络波动，正在自动尝试恢复直连…')
           this.attemptRecovery()
         } else if (state === 'failed') {
           this.clearConnectTimeout()
-          this.callbacks.onPhase('failed', NAT_FAIL_MESSAGE)
+          this.callbacks.onPhase('failed', this.getInitialFailMessage())
         }
       }
     }
@@ -286,7 +254,7 @@ export class PeerConnectionManager {
         void this.refreshSafetyCode()
       } else if (pc.connectionState === 'failed' && !this.hasConnectedOnce) {
         this.clearConnectTimeout()
-        this.callbacks.onPhase('failed', NAT_FAIL_MESSAGE)
+        this.callbacks.onPhase('failed', this.getInitialFailMessage())
       }
     }
 
@@ -507,12 +475,19 @@ export class PeerConnectionManager {
     if (!this.disposed) this.callbacks.onSafetyCode(code)
   }
 
-  private startConnectTimeout(): void {
+  private getInitialFailMessage(): string {
+    if (this.mode === 'manual' && !this.hasConnectedOnce) {
+      return this.slot === 'B' ? MANUAL_WAIT_TIMEOUT_MESSAGE : MANUAL_CONNECT_TIMEOUT_MESSAGE
+    }
+    return NAT_FAIL_MESSAGE
+  }
+
+  private startConnectTimeout(timeoutMs = CONNECT_TIMEOUT_MS, failMessage = NAT_FAIL_MESSAGE): void {
     this.clearConnectTimeout()
     this.connectTimer = window.setTimeout(() => {
       if (this.disposed || this.channel?.readyState === 'open') return
-      this.callbacks.onPhase('failed', NAT_FAIL_MESSAGE)
-    }, CONNECT_TIMEOUT_MS)
+      this.callbacks.onPhase('failed', failMessage)
+    }, timeoutMs)
   }
 
   private clearConnectTimeout(): void {

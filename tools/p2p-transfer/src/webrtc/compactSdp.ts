@@ -354,7 +354,7 @@ function decodeCompactToken(token: string, expectedType: 'offer' | 'answer'): RT
     `a=sctp-port:${sctpPort}`,
     'a=max-message-size:262144',
     ...candidateLines,
-    'a=end-of-candidates',
+    ...(role === 'answer' ? ['a=end-of-candidates'] : []),
     '',
   ].join('\r\n')
 
@@ -379,7 +379,10 @@ export function decodeManualPayload(raw: string, expectedType: 'offer' | 'answer
   if (record.type !== expectedType || typeof record.sdp !== 'string' || !record.sdp.includes('v=0')) {
     throw new Error(expectedType === 'offer' ? '未能识别为有效的邀请口令。' : '未能识别为有效的回执口令。')
   }
-  return { type: expectedType, sdp: record.sdp }
+  const sdp = expectedType === 'offer'
+    ? record.sdp.replace(/^a=end-of-candidates\r?\n?/gm, '')
+    : record.sdp
+  return { type: expectedType, sdp }
 }
 
 export type ScannedPayload =
