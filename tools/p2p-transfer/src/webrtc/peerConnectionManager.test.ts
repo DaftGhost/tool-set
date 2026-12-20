@@ -124,7 +124,7 @@ afterEach(() => {
 })
 
 describe('PeerConnectionManager and SignalingClient', () => {
-  it('strips remote candidates on manual answerer so it waits passively until 3-minute timeout', async () => {
+  it('keeps remote candidates intact on manual answerer (matching online mode) and ignores transient failed states until 3-minute wait timeout', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
     const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
@@ -154,51 +154,27 @@ describe('PeerConnectionManager and SignalingClient', () => {
     expect(parsedAnswer.offerTag).toBe('00010203')
 
     const pc = MockRTCPeerConnection.instances[0]!
-    expect(pc.setRemoteCalls[0]?.sdp).not.toContain('a=candidate:')
+    expect(pc.setRemoteCalls[0]?.sdp).toContain('a=candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host')
     expect(pc.setRemoteCalls[0]?.sdp).not.toContain('a=end-of-candidates')
-    expect(pc.setRemoteCalls[0]?.sdp).toContain('a=ice-options:trickle')
 
-    await vi.advanceTimersByTimeAsync(120_000)
+    // Simulate Chromium going checking -> disconnected -> failed while waiting for initiator to scan.
+    pc.iceConnectionState = 'checking'
+    pc.oniceconnectionstatechange?.()
+    await vi.advanceTimersByTimeAsync(25_000)
+    pc.iceConnectionState = 'disconnected'
+    pc.oniceconnectionstatechange?.()
+    pc.connectionState = 'failed'
+    pc.onconnectionstatechange?.()
+    expect(events.some((e) => e.phase === 'failed')).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(95_000)
     expect(events.some((e) => e.phase === 'failed')).toBe(false)
 
     await vi.advanceTimersByTimeAsync(60_001)
     expect(events.at(-1)).toEqual({ phase: 'failed', detail: MANUAL_WAIT_TIMEOUT_MESSAGE })
   })
 
-  it('switches manual answerer to 30s connect timer once incoming probe triggers checking', async () => {
-    vi.useFakeTimers()
-    vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
-    const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
-    const manager = new PeerConnectionManager({
-      onPhase: (phase, detail) => events.push({ phase, detail }),
-      onChannelOpen: () => {},
-      onChannelClose: () => {},
-      onChannelMessage: () => {},
-      onSafetyCode: () => {},
-      onRtt: () => {},
-      onPeerOnline: () => {},
-    })
-
-    await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
-    const pc = MockRTCPeerConnection.instances[0]!
-    pc.statsEntries = [
-      { type: 'local-candidate', address: '192.168.1.2', candidateType: 'host' },
-      { type: 'remote-candidate', address: '192.168.1.9', candidateType: 'host' },
-      { type: 'candidate-pair', state: 'in-progress', requestsSent: 6, responsesReceived: 0 },
-    ]
-    await vi.advanceTimersByTimeAsync(90_000)
-    expect(events.some((e) => e.phase === 'failed')).toBe(false)
-
-    pc.iceConnectionState = 'checking'
-    pc.oniceconnectionstatechange?.()
-    expect(events.at(-1)?.detail).toContain('对方已扫码')
-
-    await vi.advanceTimersByTimeAsync(30_001)
-    expect(events.at(-1)?.phase).toBe('failed')
-    expect(events.at(-1)?.detail).toContain('6 次')
-  })
-
-  it('connects manual answerer when data channel opens late after checking starts', async () => {
+  it('recovers manual answerer after transient conn:failed once initiator scans late', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
     const phases: ConnectionPhase[] = []
@@ -214,17 +190,25 @@ describe('PeerConnectionManager and SignalingClient', () => {
 
     await manager.acceptManualOffer(JSON.stringify({ type: 'offer', sdp: 'v=0\r\nm=application 9' }))
     const pc = MockRTCPeerConnection.instances[0]!
-    await vi.advanceTimersByTimeAsync(90_000)
     pc.iceConnectionState = 'checking'
     pc.oniceconnectionstatechange?.()
+    await vi.advanceTimersByTimeAsync(25_000)
+    pc.iceConnectionState = 'disconnected'
+    pc.oniceconnectionstatechange?.()
+    pc.connectionState = 'failed'
+    pc.onconnectionstatechange?.()
+    expect(phases).not.toContain('failed')
 
+    await vi.advanceTimersByTimeAsync(20_000)
+    pc.iceConnectionState = 'checking'
+    pc.oniceconnectionstatechange?.()
     const channel = new MockDataChannel()
     channel.readyState = 'open'
     pc.ondatachannel?.({ channel })
     channel.onopen?.()
     expect(phases).toContain('connected')
 
-    await vi.advanceTimersByTimeAsync(120_000)
+    await vi.advanceTimersByTimeAsync(150_000)
     expect(phases).not.toContain('failed')
   })
 
@@ -282,6 +266,44 @@ describe('PeerConnectionManager and SignalingClient', () => {
     await vi.advanceTimersByTimeAsync(15_000)
     expect(events.at(-1)?.phase).toBe('failed')
     expect(events.at(-1)?.detail).toContain('mDNS')
+  })
+
+  it('reports mDNS failure via CandidateTracker when Chromium getStats omits unresolved .local remote candidates', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('RTCPeerConnection', MockRTCPeerConnection)
+    const events: Array<{ phase: ConnectionPhase; detail?: string }> = []
+    const manager = new PeerConnectionManager({
+      onPhase: (phase, detail) => events.push({ phase, detail }),
+      onChannelOpen: () => {},
+      onChannelClose: () => {},
+      onChannelMessage: () => {},
+      onSafetyCode: () => {},
+      onRtt: () => {},
+      onPeerOnline: () => {},
+    })
+
+    await manager.createManualOffer()
+    const pc = MockRTCPeerConnection.instances[0]!
+    pc.statsEntries = [
+      { type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' },
+      { type: 'local-candidate', address: '203.0.113.8', candidateType: 'srflx' },
+    ]
+    const answerWithMdns = JSON.stringify({
+      type: 'answer',
+      sdp: [
+        'v=0',
+        `a=fingerprint:sha-256 ${FP_B}`,
+        'a=candidate:1 1 udp 2122260223 550e8400-e29b-41d4-a716-446655440000.local 50000 typ host',
+        '',
+      ].join('\r\n'),
+    })
+    await manager.applyManualAnswer(answerWithMdns)
+
+    await vi.advanceTimersByTimeAsync(30_001)
+    expect(events.at(-1)?.phase).toBe('failed')
+    expect(events.at(-1)?.detail).toContain('mDNS')
+    expect(events.at(-1)?.detail).toContain('UDP 5353')
+    expect(events.at(-1)?.detail).not.toContain('确实未收到')
   })
 
   it('recreates B peer connection on fresh offer and enforces impolite collision handling on A', async () => {

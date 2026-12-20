@@ -2,7 +2,7 @@ import { extractDtlsFingerprint } from './safetyCode.ts'
 
 export const COMPACT_SDP_PREFIX = 'P2P1:'
 const CODEC_VERSION = 1
-const MAX_CANDIDATES = 4
+const MAX_CANDIDATES = 6
 
 type SetupRole = 'actpass' | 'active' | 'passive'
 type CandidateType = 'host' | 'srflx'
@@ -129,14 +129,15 @@ function rankCandidate(type: CandidateType, address: string): number {
   const ipv4 = parseIpv4(address)
   if (ipv4) {
     if (ipv4[0] === 127 || (ipv4[0] === 169 && ipv4[1] === 254)) return 99
-    if (type === 'host' && isPrivateIpv4(ipv4)) return 1
-    if (type === 'srflx') return 3
-    return 4
+    if (type === 'host' && ipv4[0] === 192 && ipv4[1] === 168) return 1
+    if (type === 'host' && isPrivateIpv4(ipv4)) return 2
+    if (type === 'srflx') return 4
+    return 5
   }
-  if (type === 'host' && parseMdnsUuid(address)) return 2
+  if (type === 'host' && parseMdnsUuid(address)) return 3
   const lower = address.toLowerCase()
   if (lower === '::1' || lower.startsWith('fe80:')) return 98
-  return 5
+  return 6
 }
 
 function extractCandidates(sdp: string): ParsedCandidate[] {
@@ -160,7 +161,12 @@ function extractCandidates(sdp: string): ParsedCandidate[] {
   }
 
   candidates.sort((a, b) => a.rank - b.rank)
-  return candidates.slice(0, MAX_CANDIDATES)
+  const selected = candidates.slice(0, MAX_CANDIDATES)
+  const firstSrflx = candidates.find((candidate) => candidate.type === 'srflx')
+  if (firstSrflx && !selected.some((candidate) => candidate.type === 'srflx') && selected.length === MAX_CANDIDATES) {
+    selected[selected.length - 1] = firstSrflx
+  }
+  return selected
 }
 
 function writeLengthPrefixed(out: number[], value: string): void {
@@ -189,15 +195,6 @@ export interface DecodedManualPayload {
 export function extractOfferTag(sdp: string): string | null {
   const fpHex = extractDtlsFingerprint(sdp)
   return fpHex ? fpHex.slice(0, 8).toUpperCase() : null
-}
-
-export function stripRemoteCandidates(sdp: string): string {
-  const stripped = sdp.replace(/^a=(?:candidate:.*|end-of-candidates)\r?\n?/gm, '')
-  if (/^a=ice-options:trickle\b/m.test(stripped)) return stripped
-  if (/^a=ice-pwd:[^\r\n]+\r?\n/m.test(stripped)) {
-    return stripped.replace(/^(a=ice-pwd:[^\r\n]+\r?\n)/m, '$1a=ice-options:trickle\r\n')
-  }
-  return stripped
 }
 
 function normalizeOfferTag(raw?: string | null): string | null {

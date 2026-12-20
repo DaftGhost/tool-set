@@ -40,6 +40,43 @@ export function isWebRtcAvailable(): boolean {
   return typeof RTCPeerConnection === 'function'
 }
 
+export async function createSessionCertificate(): Promise<RTCCertificate | null> {
+  if (!isWebRtcAvailable() || typeof RTCPeerConnection.generateCertificate !== 'function') return null
+  try {
+    const keygen: EcKeyGenParams = { name: 'ECDSA', namedCurve: 'P-256' }
+    return await RTCPeerConnection.generateCertificate(keygen)
+  } catch {
+    return null
+  }
+}
+
+export function createConfiguredPeerConnection(certificate: RTCCertificate | null): RTCPeerConnection {
+  if (!isWebRtcAvailable()) {
+    throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
+  }
+  const config: RTCConfiguration = certificate
+    ? { ...RTC_CONFIG, certificates: [certificate] }
+    : RTC_CONFIG
+  try {
+    return new RTCPeerConnection(config)
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
+    }
+    throw error
+  }
+}
+
+export function disposePeerConnection(pc: RTCPeerConnection | null): void {
+  if (!pc) return
+  pc.onicecandidate = null
+  pc.oniceconnectionstatechange = null
+  pc.onconnectionstatechange = null
+  pc.onnegotiationneeded = null
+  pc.ondatachannel = null
+  pc.close()
+}
+
 export function waitForIceGathering(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve()
   return new Promise((resolve) => {

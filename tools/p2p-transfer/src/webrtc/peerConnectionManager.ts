@@ -2,10 +2,12 @@ import {
   decodeManualPayloadWithMeta,
   encodeCompactSdp,
   extractOfferTag,
-  stripRemoteCandidates,
 } from './compactSdp.ts'
 import {
   CONNECT_TIMEOUT_MS,
+  createConfiguredPeerConnection,
+  createSessionCertificate,
+  disposePeerConnection,
   HEARTBEAT_INTERVAL_MS,
   isWebRtcAvailable,
   MANUAL_ANSWER_MISMATCH_MESSAGE,
@@ -14,12 +16,11 @@ import {
   MANUAL_WAIT_TIMEOUT_MESSAGE,
   MANUAL_WAIT_TIMEOUT_MS,
   MAX_MISSED_PONGS,
-  RTC_CONFIG,
   waitForIceGathering,
   WEBRTC_UNAVAILABLE_MESSAGE,
 } from './peerConnectionConfig.ts'
 import type { ConnectionPhase, PeerCallbacks } from './peerConnectionConfig.ts'
-import { diagnosePeerFailure } from './peerDiagnostics.ts'
+import { CandidateTracker, diagnosePeerFailure } from './peerDiagnostics.ts'
 import type { FailureTrigger } from './peerDiagnostics.ts'
 import { SignalingClient } from './signalingClient.ts'
 import { computeSafetyCode } from './safetyCode.ts'
@@ -55,6 +56,7 @@ export class PeerConnectionManager {
   private pendingCandidates: RTCIceCandidateInit[] = []
   private localManualOfferTag: string | null = null
   private failureReported = false
+  private readonly candidates = new CandidateTracker()
 
   private readonly handleOnline = () => {
     if (this.mode !== 'online' || this.disposed) return
@@ -134,6 +136,7 @@ export class PeerConnectionManager {
     await pc.setLocalDescription(offer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
     const localSdp = pc.localDescription?.sdp ?? ''
+    this.candidates.recordLocalSdp(localSdp)
     this.localManualOfferTag = extractOfferTag(localSdp)
     this.callbacks.onPhase('waiting-peer', '等待对方扫码或粘贴应答码')
     return encodeCompactSdp('offer', localSdp)
@@ -151,14 +154,12 @@ export class PeerConnectionManager {
     await this.ensureCertificate()
 
     const pc = this.createPeerConnection()
-    const passiveOffer: RTCSessionDescriptionInit = {
-      type: 'offer',
-      sdp: stripRemoteCandidates(parsed.description.sdp ?? ''),
-    }
-    await pc.setRemoteDescription(passiveOffer)
+    this.candidates.recordRemoteSdp(parsed.description.sdp)
+    await pc.setRemoteDescription(parsed.description)
     const answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
     await waitForIceGathering(pc, MANUAL_GATHER_TIMEOUT_MS)
+    this.candidates.recordLocalSdp(pc.localDescription?.sdp)
     this.callbacks.onPhase('connecting', '等待对方扫描回执二维码…')
     this.startConnectTimeout(MANUAL_WAIT_TIMEOUT_MS, 'wait-timeout')
     return encodeCompactSdp('answer', pc.localDescription?.sdp ?? '', { offerTag })
@@ -170,6 +171,7 @@ export class PeerConnectionManager {
     if (parsed.offerTag && this.localManualOfferTag && parsed.offerTag !== this.localManualOfferTag) {
       throw new Error(MANUAL_ANSWER_MISMATCH_MESSAGE)
     }
+    this.candidates.recordRemoteSdp(parsed.description.sdp)
     await this.pc.setRemoteDescription(parsed.description)
     this.callbacks.onPhase('connecting')
     this.startConnectTimeout(MANUAL_CONNECT_TIMEOUT_MS, 'connect-timeout')
@@ -193,51 +195,30 @@ export class PeerConnectionManager {
 
   private async ensureCertificate(): Promise<void> {
     if (this.sessionCertificate) return
-    if (!isWebRtcAvailable() || typeof RTCPeerConnection.generateCertificate !== 'function') return
-    try {
-      const keygen: EcKeyGenParams = { name: 'ECDSA', namedCurve: 'P-256' }
-      this.sessionCertificate = await RTCPeerConnection.generateCertificate(keygen)
-    } catch {
-      this.sessionCertificate = null
-    }
+    this.sessionCertificate = await createSessionCertificate()
   }
 
   private isPolite(): boolean {
     return this.slot === 'B'
   }
 
+  private isManualAnswererWaiting(): boolean {
+    return this.mode === 'manual' && this.slot === 'B' && !this.hasConnectedOnce
+  }
+
   private createPeerConnection(): RTCPeerConnection {
-    if (this.pc) {
-      this.pc.onicecandidate = null
-      this.pc.oniceconnectionstatechange = null
-      this.pc.onconnectionstatechange = null
-      this.pc.onnegotiationneeded = null
-      this.pc.ondatachannel = null
-      this.pc.close()
-    }
+    disposePeerConnection(this.pc)
     this.pendingCandidates = []
     this.makingOffer = false
     this.ignoreOffer = false
     this.failureReported = false
+    this.candidates.reset()
 
-    const config: RTCConfiguration = this.sessionCertificate
-      ? { ...RTC_CONFIG, certificates: [this.sessionCertificate] }
-      : RTC_CONFIG
-    if (!isWebRtcAvailable()) {
-      throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
-    }
-    let pc: RTCPeerConnection
-    try {
-      pc = new RTCPeerConnection(config)
-    } catch (error) {
-      if (error instanceof TypeError) {
-        throw new Error(WEBRTC_UNAVAILABLE_MESSAGE)
-      }
-      throw error
-    }
+    const pc = createConfiguredPeerConnection(this.sessionCertificate)
     this.pc = pc
 
     pc.onicecandidate = (event) => {
+      if (event.candidate?.candidate) this.candidates.recordLocalLine(event.candidate.candidate)
       if (this.mode !== 'online' || !event.candidate) return
       const payload: SignalIcePayload = event.candidate.toJSON() as SignalIcePayload
       this.signaling?.send({ type: 'ice', payload })
@@ -255,14 +236,11 @@ export class PeerConnectionManager {
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc || this.disposed) return
       const state = pc.iceConnectionState
-      if (state === 'checking' && this.mode === 'manual' && this.slot === 'B' && !this.hasConnectedOnce) {
-        this.callbacks.onPhase('connecting', '对方已扫码，正在建立加密直连…')
-        this.startConnectTimeout(MANUAL_CONNECT_TIMEOUT_MS, 'connect-timeout')
-      } else if (state === 'disconnected' || state === 'failed') {
+      if (state === 'disconnected' || state === 'failed') {
         if (this.hasConnectedOnce && this.mode === 'online') {
           this.callbacks.onPhase('reconnecting', '网络波动，正在自动尝试恢复直连…')
           this.attemptRecovery()
-        } else if (state === 'failed') {
+        } else if (state === 'failed' && !this.isManualAnswererWaiting()) {
           void this.reportFailure(pc, 'ice-failed')
         }
       }
@@ -273,7 +251,7 @@ export class PeerConnectionManager {
       if (pc.connectionState === 'connected') {
         this.iceRestartAttempts = 0
         void this.refreshSafetyCode()
-      } else if (pc.connectionState === 'failed' && !this.hasConnectedOnce) {
+      } else if (pc.connectionState === 'failed' && !this.hasConnectedOnce && !this.isManualAnswererWaiting()) {
         void this.reportFailure(pc, 'connection-failed')
       }
     }
@@ -421,6 +399,7 @@ export class PeerConnectionManager {
     const pc = this.pc!
 
     if (signalType === 'ice' && payload && 'candidate' in payload) {
+      this.candidates.recordRemoteLine(payload.candidate)
       try {
         if (pc.remoteDescription) await pc.addIceCandidate(payload)
         else this.pendingCandidates.push(payload)
@@ -433,6 +412,7 @@ export class PeerConnectionManager {
     }
 
     if ((signalType === 'offer' || signalType === 'answer') && payload && 'sdp' in payload) {
+      this.candidates.recordRemoteSdp(payload.sdp)
       const offerCollision = signalType === 'offer' && (this.makingOffer || pc.signalingState !== 'stable')
       this.ignoreOffer = !this.isPolite() && offerCollision
       if (this.ignoreOffer) return
@@ -517,6 +497,7 @@ export class PeerConnectionManager {
       mode: this.mode,
       slot: this.slot,
       trigger,
+      observed: this.candidates.snapshot(),
     })
     if (this.disposed || (targetPc && this.pc !== targetPc) || this.isChannelOpen()) return
     this.callbacks.onPhase('failed', detail)
@@ -560,6 +541,7 @@ export class PeerConnectionManager {
     this.stopHeartbeat()
     this.localManualOfferTag = null
     this.failureReported = false
+    this.candidates.reset()
     window.removeEventListener('online', this.handleOnline)
     document.removeEventListener('visibilitychange', this.handleVisibility)
     if (this.channel) {
@@ -569,15 +551,8 @@ export class PeerConnectionManager {
       this.channel.close()
       this.channel = null
     }
-    if (this.pc) {
-      this.pc.onicecandidate = null
-      this.pc.oniceconnectionstatechange = null
-      this.pc.onconnectionstatechange = null
-      this.pc.onnegotiationneeded = null
-      this.pc.ondatachannel = null
-      this.pc.close()
-      this.pc = null
-    }
+    disposePeerConnection(this.pc)
+    this.pc = null
     this.callbacks.onRtt(null)
   }
 }

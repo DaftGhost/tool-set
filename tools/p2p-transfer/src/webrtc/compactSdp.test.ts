@@ -6,7 +6,6 @@ import {
   encodeCompactSdp,
   extractOfferTag,
   inspectScannedPayload,
-  stripRemoteCandidates,
 } from './compactSdp.ts'
 import { computeSafetyCode } from './safetyCode.ts'
 
@@ -116,13 +115,22 @@ describe('compactSdp', () => {
     expect(() => decodeManualPayload('P2P1:!!!', 'offer')).toThrow()
   })
 
-  it('round-trips answer offerTag and strips remote candidates for passive Trickle ICE waiting', () => {
+  it('round-trips answer offerTag and keeps 192.168 LAN + srflx candidates ahead of competing private interfaces', () => {
     const offerSdp = buildSampleSdp({
       fp: FP_A,
       setup: 'actpass',
       ufrag: 'abcd',
       pwd: 'abcdefghijklmnopqrstuvwx',
-      candidates: ['a=candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host'],
+      candidates: [
+        'a=candidate:1 1 udp 2122260223 10.18.211.169 50001 typ host',
+        'a=candidate:2 1 udp 2122260223 172.17.0.1 50002 typ host',
+        'a=candidate:3 1 udp 2122260223 172.18.0.1 50003 typ host',
+        'a=candidate:4 1 udp 2122260223 172.19.0.1 50004 typ host',
+        'a=candidate:5 1 udp 2122260223 172.20.0.1 50005 typ host',
+        'a=candidate:6 1 udp 2122260223 172.21.0.1 50006 typ host',
+        'a=candidate:7 1 udp 2122194687 192.168.5.3 50007 typ host',
+        'a=candidate:8 1 udp 1686052607 203.0.113.8 50008 typ srflx raddr 192.168.5.3 rport 50007',
+      ],
     })
     const answerSdp = buildSampleSdp({
       fp: FP_B,
@@ -134,6 +142,12 @@ describe('compactSdp', () => {
     const offerTag = extractOfferTag(offerSdp)
     expect(offerTag).toBe('00010203')
 
+    const compactOffer = encodeCompactSdp('offer', offerSdp)
+    const decodedOffer = decodeManualPayloadWithMeta(compactOffer, 'offer')
+    expect(decodedOffer.description.sdp).toContain('192.168.5.3 50007 typ host')
+    expect(decodedOffer.description.sdp).toContain('203.0.113.8 50008 typ srflx')
+    expect(decodedOffer.description.sdp).not.toContain('a=end-of-candidates')
+
     const compactAnswer = encodeCompactSdp('answer', answerSdp, { offerTag })
     const decodedCompact = decodeManualPayloadWithMeta(compactAnswer, 'answer')
     expect(decodedCompact.offerTag).toBe(offerTag)
@@ -144,14 +158,6 @@ describe('compactSdp', () => {
 
     const fallbackAnswer = encodeCompactSdp('answer', 'v=0\r\nm=application 9', { offerTag })
     expect(decodeManualPayloadWithMeta(fallbackAnswer, 'answer').offerTag).toBe(offerTag)
-
-    const passiveOfferSdp = stripRemoteCandidates(offerSdp)
-    expect(passiveOfferSdp).not.toContain('a=candidate:')
-    expect(passiveOfferSdp).not.toContain('a=end-of-candidates')
-    expect(passiveOfferSdp).toContain('a=ice-options:trickle')
-    expect(passiveOfferSdp).toContain('a=ice-ufrag:abcd')
-    expect(passiveOfferSdp).toContain('a=ice-pwd:abcdefghijklmnopqrstuvwx')
-    expect(passiveOfferSdp).toContain('a=fingerprint:sha-256')
   })
 
   it('falls back to raw JSON when SDP lacks required DTLS, ICE, or candidate fields', () => {

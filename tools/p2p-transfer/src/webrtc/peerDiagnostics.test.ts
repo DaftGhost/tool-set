@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MANUAL_WAIT_TIMEOUT_MESSAGE } from './peerConnectionConfig.ts'
-import { diagnosePeerFailure } from './peerDiagnostics.ts'
+import { CandidateTracker, diagnosePeerFailure, parseCandidateLine } from './peerDiagnostics.ts'
 
 function createMockPc(opts: {
   stats?: Array<Record<string, unknown>>
@@ -19,6 +19,34 @@ function createMockPc(opts: {
     getStats: async () => map as unknown as RTCStatsReport,
   } as unknown as RTCPeerConnection
 }
+
+describe('CandidateTracker and parseCandidateLine', () => {
+  it('parses usable candidates, deduplicates them, and filters loopback/link-local addresses', () => {
+    expect(parseCandidateLine('candidate:1 1 udp 2122260223 127.0.0.1 40000 typ host')).toBeNull()
+    expect(parseCandidateLine('a=candidate:2 1 udp 2122260223 fe80::1 40001 typ host')).toBeNull()
+    expect(parseCandidateLine('candidate:3 1 udp 2122260223 169.254.1.2 40002 typ host')).toBeNull()
+    expect(parseCandidateLine('candidate:4 1 udp 2122260223 ::1 40003 typ host')).toBeNull()
+    expect(parseCandidateLine('candidate:5 1 udp 2122260223 550e8400-e29b-41d4-a716-446655440000.local 50000 typ host')).toEqual({
+      address: '550e8400-e29b-41d4-a716-446655440000.local',
+      candidateType: 'host',
+    })
+
+    const tracker = new CandidateTracker()
+    tracker.recordLocalLine('candidate:1 1 udp 2122260223 192.168.5.14 50000 typ host')
+    tracker.recordLocalSdp([
+      'v=0',
+      'a=candidate:1 1 udp 2122260223 192.168.5.14 50000 typ host',
+      'a=candidate:2 1 udp 1686052607 203.0.113.8 50001 typ srflx raddr 0.0.0.0 rport 0',
+      'a=candidate:3 1 udp 2122260223 127.0.0.1 50002 typ host',
+    ].join('\r\n'))
+    tracker.recordRemoteLine('candidate:1 1 udp 2122260223 550e8400-e29b-41d4-a716-446655440000.local 50003 typ host')
+    tracker.recordRemoteLine('candidate:2 1 udp 2122260223 550e8400-e29b-41d4-a716-446655440000.local 50004 typ host')
+
+    const snap = tracker.snapshot()
+    expect(snap.local).toHaveLength(2)
+    expect(snap.remote).toHaveLength(1)
+  })
+})
 
 describe('diagnosePeerFailure', () => {
   it('returns wait timeout message directly when trigger is wait-timeout', async () => {
@@ -42,15 +70,64 @@ describe('diagnosePeerFailure', () => {
     expect(result).toContain('未能获取本机可用网络地址')
   })
 
-  it('reports missing remote candidates', async () => {
-    const pc = createMockPc({
+  it('distinguishes truly missing remote candidates from unresolved mDNS .local candidates omitted by getStats', async () => {
+    const trulyMissingPc = createMockPc({
       stats: [{ type: 'local-candidate', address: '192.168.1.2', candidateType: 'host' }],
     })
-    const result = await diagnosePeerFailure(pc, { mode: 'manual', slot: 'A', trigger: 'ice-failed' })
-    expect(result).toContain('未收到对方的可用网络地址')
+    const missingResult = await diagnosePeerFailure(trulyMissingPc, { mode: 'online', slot: 'A', trigger: 'connect-timeout' })
+    expect(missingResult).toContain('确实未收到对方的任何网络候选地址')
+    expect(missingResult).toContain('1 个局域网 IPv4')
 
-    const resultB = await diagnosePeerFailure(pc, { mode: 'manual', slot: 'B', trigger: 'ice-failed' })
+    const resultB = await diagnosePeerFailure(trulyMissingPc, { mode: 'manual', slot: 'B', trigger: 'ice-failed' })
     expect(resultB).toBe(MANUAL_WAIT_TIMEOUT_MESSAGE)
+
+    // Chromium omits unresolved .local remote-candidate and candidate-pair from getStats().
+    const unresolvedMdnsPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' },
+        { type: 'local-candidate', address: '203.0.113.8', candidateType: 'srflx' },
+      ],
+    })
+    const mdnsResult = await diagnosePeerFailure(unresolvedMdnsPc, {
+      mode: 'online',
+      slot: 'A',
+      trigger: 'connect-timeout',
+      observed: {
+        local: [{ address: '192.168.5.14', candidateType: 'host' }],
+        remote: [{ address: '550e8400-e29b-41d4-a716-446655440000.local', candidateType: 'host' }],
+      },
+    })
+    expect(mdnsResult).toContain('mDNS')
+    expect(mdnsResult).toContain('UDP 5353')
+    expect(mdnsResult).toContain('1 个 .local')
+    expect(mdnsResult).not.toContain('确实未收到')
+  })
+
+  it('reports IP family mismatch and generic unpaired remote candidates when getStats has no pairs', async () => {
+    const mismatchPc = createMockPc({
+      stats: [{ type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' }],
+    })
+    const mismatchResult = await diagnosePeerFailure(mismatchPc, {
+      mode: 'manual',
+      slot: 'A',
+      trigger: 'connect-timeout',
+      observed: {
+        local: [{ address: '192.168.5.14', candidateType: 'host' }],
+        remote: [{ address: '2001:db8::1', candidateType: 'host' }],
+      },
+    })
+    expect(mismatchResult).toContain('地址族不兼容')
+
+    const unpairedResult = await diagnosePeerFailure(mismatchPc, {
+      mode: 'manual',
+      slot: 'A',
+      trigger: 'connect-timeout',
+      observed: {
+        local: [{ address: '192.168.5.14', candidateType: 'host' }],
+        remote: [{ address: '192.168.5.20', candidateType: 'host' }],
+      },
+    })
+    expect(unpairedResult).toContain('未能建立任何候选对')
   })
 
   it('distinguishes mDNS, IP family mismatch, and generic UDP send failures when requestsSent is 0', async () => {
@@ -82,7 +159,20 @@ describe('diagnosePeerFailure', () => {
     expect(await diagnosePeerFailure(udpPc, { mode: 'manual', slot: 'A', trigger: 'ice-failed' })).toContain('UDP')
   })
 
-  it('distinguishes srflx NAT/firewall drops from host-only LAN drops when responsesReceived is 0', async () => {
+  it('distinguishes same-LAN VPN/AP-isolation drops, srflx NAT drops, and host-only drops when responsesReceived is 0', async () => {
+    const sameLanVpnPc = createMockPc({
+      stats: [
+        { type: 'local-candidate', address: '192.168.5.14', candidateType: 'host' },
+        { type: 'remote-candidate', address: '192.168.5.3', candidateType: 'host' },
+        { type: 'remote-candidate', address: '14.137.229.61', candidateType: 'srflx' },
+        { type: 'candidate-pair', state: 'failed', requestsSent: 10, responsesReceived: 0 },
+      ],
+    })
+    const sameLanResult = await diagnosePeerFailure(sameLanVpnPc, { mode: 'online', slot: 'A', trigger: 'connect-timeout' })
+    expect(sameLanResult).toContain('双方已在同一局域网')
+    expect(sameLanResult).toContain('VPN/代理')
+    expect(sameLanResult).toContain('10 次')
+
     const srflxPc = createMockPc({
       stats: [
         { type: 'local-candidate', address: '192.168.1.2', candidateType: 'host' },
@@ -97,7 +187,7 @@ describe('diagnosePeerFailure', () => {
     const hostPc = createMockPc({
       stats: [
         { type: 'local-candidate', address: '192.168.1.2', candidateType: 'host' },
-        { type: 'remote-candidate', address: '192.168.1.9', candidateType: 'host' },
+        { type: 'remote-candidate', address: '192.168.2.9', candidateType: 'host' },
         { type: 'candidate-pair', state: 'failed', requestsSent: 5, responsesReceived: 0 },
       ],
     })
