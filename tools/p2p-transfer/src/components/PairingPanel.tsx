@@ -14,7 +14,8 @@ interface Props {
   mode: PairingMode
   onModeChange: (mode: PairingMode) => void
   activeRoom: ActiveRoomView | null
-  initialJoinCode: string
+  linkJoinCode: string
+  onClearLinkJoinCode: () => void
   busy: boolean
   waitingMessage: string
   onCreateRoom: () => void
@@ -24,10 +25,11 @@ interface Props {
   manualOffer: string
   manualOfferShareUrl: string
   manualAnswer: string
-  initialManualOffer: string
+  manualStatus: 'idle' | 'connecting' | 'failed'
   onCreateManualOffer: () => void
-  onAcceptManualOffer: (rawOffer: string) => void
-  onApplyManualAnswer: (rawAnswer: string) => void
+  onOpenScanner: (prompt: 'any' | 'answer') => void
+  onSmartPayload: (raw: string) => void
+  onResetManual: () => void
 }
 
 function formatCode(code: string): string {
@@ -45,7 +47,8 @@ export function PairingPanel({
   mode,
   onModeChange,
   activeRoom,
-  initialJoinCode,
+  linkJoinCode,
+  onClearLinkJoinCode,
   busy,
   waitingMessage,
   onCreateRoom,
@@ -55,17 +58,14 @@ export function PairingPanel({
   manualOffer,
   manualOfferShareUrl,
   manualAnswer,
-  initialManualOffer,
+  manualStatus,
   onCreateManualOffer,
-  onAcceptManualOffer,
-  onApplyManualAnswer,
+  onOpenScanner,
+  onSmartPayload,
+  onResetManual,
 }: Props) {
-  const [joinCode, setJoinCode] = useState(initialJoinCode)
+  const [joinCode, setJoinCode] = useState('')
   const [now, setNow] = useState(() => Date.now())
-
-  useEffect(() => {
-    if (initialJoinCode) setJoinCode(initialJoinCode)
-  }, [initialJoinCode])
 
   useEffect(() => {
     if (!activeRoom) return
@@ -77,153 +77,175 @@ export function PairingPanel({
   const cleanJoinCode = joinCode.replace(/\D/g, '').slice(0, 6)
 
   return (
-    <section className="grid gap-section" aria-label="配对连接">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-control border border-line bg-surface p-1 shadow-panel" role="tablist" aria-label="配对模式">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'online'}
-            className={`min-h-control rounded-badge px-4 py-1.5 text-value font-semibold transition-colors ${mode === 'online' ? 'bg-primary text-surface' : 'bg-transparent text-muted hover:text-ink'}`}
-            onClick={() => onModeChange('online')}
-          >
-            在线配对
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'manual'}
-            className={`min-h-control rounded-badge px-4 py-1.5 text-value font-semibold transition-colors ${mode === 'manual' ? 'bg-primary text-surface' : 'bg-transparent text-muted hover:text-ink'}`}
-            onClick={() => onModeChange('manual')}
-          >
-            无服务端手动配对
-          </button>
-        </div>
-        <p className="text-ui text-muted">
-          {mode === 'online'
-            ? '仅配对阶段经过轻量信令服务器，消息与文件全程端到端直连。'
-            : '不经过任何服务器，使用紧凑二维码互扫或粘贴配对码直接建立直连。'}
-        </p>
+    <section className="grid justify-items-center gap-section" aria-label="配对连接">
+      <div className="inline-flex rounded-control border border-line bg-surface p-1 shadow-panel" role="tablist" aria-label="配对模式">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'online'}
+          className={`min-h-control rounded-badge px-5 py-1.5 text-value font-semibold transition-colors ${mode === 'online' ? 'bg-primary text-surface' : 'bg-transparent text-muted hover:text-ink'}`}
+          onClick={() => onModeChange('online')}
+        >
+          在线配对
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'manual'}
+          className={`min-h-control rounded-badge px-5 py-1.5 text-value font-semibold transition-colors ${mode === 'manual' ? 'bg-primary text-surface' : 'bg-transparent text-muted hover:text-ink'}`}
+          onClick={() => onModeChange('manual')}
+        >
+          离线直连
+        </button>
       </div>
 
       {mode === 'online' ? (
-        <div className="pairing-grid gap-section">
-          <section className="flex flex-col justify-between rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-5" aria-labelledby="create-heading">
+        activeRoom ? (
+          <section
+            className="pairing-card grid justify-items-center gap-4 rounded-panel border border-line bg-surface p-panel text-center shadow-panel max-phone:p-5"
+            aria-labelledby="online-waiting-heading"
+          >
             <div>
-              <h2 id="create-heading" className="text-section text-ink">创建配对</h2>
-              <p className="mt-1.5 text-ui text-muted">生成 6 位配对码与二维码，另一台设备输入或扫码即可直连。</p>
-              {activeRoom ? (
-                <div className="mt-5 grid gap-4">
-                  <div className="flex flex-wrap items-center gap-5 max-phone:flex-col max-phone:items-start">
-                    <QrCodeSvg value={activeRoom.shareUrl} label={`配对二维码 ${activeRoom.code}`} />
-                    <div className="min-w-0 flex-1">
-                      <span className="text-meta uppercase tracking-eyebrow text-muted">配对码</span>
-                      <p className="pairing-code mt-1 font-mono text-figure text-primary-deep">{formatCode(activeRoom.code)}</p>
-                      <p className="mt-2 text-ui text-muted">
-                        有效期剩余 <span className="font-mono text-ink">{formatCountdown(remainingMs)}</span>
-                      </p>
-                      {waitingMessage && <p className="mt-1 text-ui text-primary">{waitingMessage}</p>}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      className="min-h-control rounded-control border border-primary bg-primary-soft px-3.5 py-2 text-value font-semibold text-primary-deep transition-colors enabled:hover:bg-primary-soft-hover"
-                      onClick={() => onCopyText(activeRoom.code, '配对码')}
-                    >
-                      复制配对码
-                    </button>
-                    <button
-                      type="button"
-                      className="min-h-control rounded-control border border-line bg-surface-alt px-3.5 py-2 text-value font-semibold text-ink transition-colors enabled:hover:bg-primary-soft"
-                      onClick={() => onCopyText(activeRoom.shareUrl, '配对链接')}
-                    >
-                      复制分享链接
-                    </button>
-                    <button
-                      type="button"
-                      className="min-h-control rounded-control border border-line bg-transparent px-3.5 py-2 text-value font-semibold text-muted transition-colors enabled:hover:border-clay enabled:hover:text-danger"
-                      onClick={onCancelRoom}
-                    >
-                      取消等待
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="mt-5 rounded-inset border border-line-soft bg-surface-alt p-4 text-ui text-muted">
-                  全站最多同时保持 10 对在线连接。配对成功后，即使切换网络也会在 60 秒内自动尝试续连。
-                </div>
-              )}
+              <h2 id="online-waiting-heading" className="text-title text-ink">等待对方加入</h2>
+              <p className="mt-1 text-ui text-muted">
+                剩余有效期 <span className="font-mono text-ink">{formatCountdown(remainingMs)}</span>
+                {waitingMessage ? ` · ${waitingMessage}` : ''}
+              </p>
             </div>
-            {!activeRoom && (
-              <div className="mt-5">
-                <button
-                  type="button"
-                  className="inline-flex min-h-control w-full items-center justify-center rounded-control border border-primary bg-primary px-4 py-2.5 text-body font-semibold text-surface transition-colors enabled:hover:border-primary-deep enabled:hover:bg-primary-deep"
-                  onClick={onCreateRoom}
-                  disabled={busy}
-                >
-                  {busy ? '正在创建…' : '生成配对码'}
-                </button>
-              </div>
-            )}
-          </section>
 
-          <section className="flex flex-col justify-between rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-5" aria-labelledby="join-heading">
+            <div className="qr-focus-wrap">
+              <QrCodeSvg value={activeRoom.shareUrl} label={`配对二维码 ${activeRoom.code}`} />
+            </div>
+
             <div>
-              <h2 id="join-heading" className="text-section text-ink">加入配对</h2>
-              <p className="mt-1.5 text-ui text-muted">输入对方设备上的 6 位数字配对码，或直接打开对方分享的链接。</p>
-              <form
-                className="mt-5 grid gap-4"
-                onSubmit={(event) => {
-                  event.preventDefault()
-                  if (cleanJoinCode.length === 6) onJoinRoom(cleanJoinCode)
-                }}
+              <span className="text-meta uppercase tracking-eyebrow text-muted">配对码</span>
+              <p className="pairing-code mt-1 font-mono text-figure text-primary-deep">{formatCode(activeRoom.code)}</p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                className="min-h-control rounded-control border border-primary bg-primary-soft px-3.5 py-2 text-value font-semibold text-primary-deep transition-colors enabled:hover:bg-primary-soft-hover"
+                onClick={() => onCopyText(activeRoom.code, '配对码')}
               >
-                <label className="grid gap-2" htmlFor="join-code-input">
-                  <span className="text-label font-semibold text-muted">6 位数字配对码</span>
-                  <input
-                    id="join-code-input"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={6}
-                    placeholder="例如 482910"
-                    value={cleanJoinCode}
-                    onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
-                    className="pairing-code min-h-control w-full rounded-control border border-line bg-surface-alt px-4 py-2.5 font-mono text-title text-ink transition-colors focus:border-primary focus:outline-none"
-                  />
-                </label>
-                {initialJoinCode && (
-                  <p className="rounded-inset border border-primary-muted bg-primary-soft px-3 py-2 text-ui text-primary-deep">
-                    已从链接填入配对码 {initialJoinCode}，点击下方按钮即可加入。
-                  </p>
-                )}
+                复制配对码
+              </button>
+              <button
+                type="button"
+                className="min-h-control rounded-control border border-line bg-surface-alt px-3.5 py-2 text-value font-semibold text-ink transition-colors enabled:hover:bg-primary-soft"
+                onClick={() => onCopyText(activeRoom.shareUrl, '链接')}
+              >
+                复制链接
+              </button>
+              <button
+                type="button"
+                className="min-h-control rounded-control border border-line bg-transparent px-3.5 py-2 text-value font-semibold text-muted transition-colors enabled:hover:border-clay enabled:hover:text-danger"
+                onClick={onCancelRoom}
+              >
+                取消等待
+              </button>
+            </div>
+          </section>
+        ) : linkJoinCode ? (
+          <section
+            className="pairing-card grid justify-items-center gap-4 rounded-panel border border-line bg-surface p-panel text-center shadow-panel max-phone:p-5"
+            aria-labelledby="online-confirm-heading"
+          >
+            <div>
+              <h2 id="online-confirm-heading" className="text-title text-ink">加入配对</h2>
+              <p className="mt-1 text-ui text-muted">确认后将与对方建立点对点直连。</p>
+            </div>
+            <p className="pairing-code font-mono text-figure text-primary-deep">{formatCode(linkJoinCode)}</p>
+            <div className="grid w-full gap-2.5">
+              <button
+                type="button"
+                className="inline-flex min-h-control w-full items-center justify-center rounded-control border border-primary bg-primary px-4 py-2.5 text-body font-semibold text-surface transition-colors enabled:hover:border-primary-deep enabled:hover:bg-primary-deep"
+                onClick={() => onJoinRoom(linkJoinCode)}
+                disabled={busy}
+              >
+                {busy ? '正在连接…' : '立即连接'}
+              </button>
+              <button
+                type="button"
+                className="min-h-control rounded-control border border-line bg-transparent px-4 py-2 text-value font-semibold text-muted transition-colors enabled:hover:text-ink"
+                onClick={onClearLinkJoinCode}
+                disabled={busy}
+              >
+                改用其他方式
+              </button>
+            </div>
+          </section>
+        ) : (
+          <section
+            className="pairing-card grid gap-5 rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-5"
+            aria-labelledby="online-idle-heading"
+          >
+            <div className="grid gap-3 text-center">
+              <h2 id="online-idle-heading" className="text-title text-ink">在线配对</h2>
+              <p className="text-ui text-muted">生成后对方输码或扫码即可直连，支持断网自动续连。</p>
+              <button
+                type="button"
+                className="inline-flex min-h-control w-full items-center justify-center rounded-control border border-primary bg-primary px-4 py-2.5 text-body font-semibold text-surface transition-colors enabled:hover:border-primary-deep enabled:hover:bg-primary-deep"
+                onClick={onCreateRoom}
+                disabled={busy}
+              >
+                {busy ? '正在创建…' : '生成 6 位配对码'}
+              </button>
+            </div>
+
+            <form
+              className="grid gap-3 border-t border-line-soft pt-5"
+              onSubmit={(event) => {
+                event.preventDefault()
+                if (cleanJoinCode.length === 6) onJoinRoom(cleanJoinCode)
+              }}
+            >
+              <label className="text-label font-semibold text-muted" htmlFor="join-code-input">
+                已有配对码？直接加入
+              </label>
+              <div className="flex gap-2 max-phone:flex-col">
+                <input
+                  id="join-code-input"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="6 位数字"
+                  value={cleanJoinCode}
+                  onChange={(event) => setJoinCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                  className="pairing-code min-h-control min-w-0 flex-1 rounded-control border border-line bg-surface-alt px-4 py-2 font-mono text-title text-ink transition-colors focus:border-primary focus:outline-none"
+                />
                 <button
                   type="submit"
-                  className="inline-flex min-h-control w-full items-center justify-center rounded-control border border-primary bg-primary px-4 py-2.5 text-body font-semibold text-surface transition-colors enabled:hover:border-primary-deep enabled:hover:bg-primary-deep"
+                  className="min-h-control shrink-0 rounded-control border border-primary bg-primary px-5 py-2 text-value font-semibold text-surface transition-colors enabled:hover:bg-primary-deep"
                   disabled={busy || cleanJoinCode.length !== 6}
                 >
-                  {busy ? '正在加入…' : '加入并建立直连'}
+                  加入
                 </button>
-              </form>
-            </div>
-            <p className="mt-5 border-t border-line-soft pt-3.5 text-ui text-muted">
-              连上后双方操作完全对等。若两台设备位于同一 Wi-Fi，将优先走内网高速通道。
-            </p>
+                <button
+                  type="button"
+                  className="min-h-control shrink-0 rounded-control border border-primary bg-primary-soft px-4 py-2 text-value font-semibold text-primary-deep transition-colors enabled:hover:bg-primary-soft-hover"
+                  onClick={() => onOpenScanner('any')}
+                  disabled={busy}
+                >
+                  扫一扫
+                </button>
+              </div>
+            </form>
           </section>
-        </div>
+        )
       ) : (
         <ManualPairingSection
           busy={busy}
           manualOffer={manualOffer}
           manualOfferShareUrl={manualOfferShareUrl}
           manualAnswer={manualAnswer}
-          initialManualOffer={initialManualOffer}
+          manualStatus={manualStatus}
           onCreateManualOffer={onCreateManualOffer}
-          onAcceptManualOffer={onAcceptManualOffer}
-          onApplyManualAnswer={onApplyManualAnswer}
+          onOpenScanner={onOpenScanner}
+          onSmartPayload={onSmartPayload}
           onCopyText={onCopyText}
+          onResetManual={onResetManual}
         />
       )}
     </section>

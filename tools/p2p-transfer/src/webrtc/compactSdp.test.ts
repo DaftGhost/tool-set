@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { COMPACT_SDP_PREFIX, decodeManualPayload, encodeCompactSdp } from './compactSdp.ts'
+import { COMPACT_SDP_PREFIX, decodeManualPayload, encodeCompactSdp, inspectScannedPayload } from './compactSdp.ts'
 import { computeSafetyCode } from './safetyCode.ts'
 
 const FP_A = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0').toUpperCase()).join(':')
@@ -145,5 +145,39 @@ describe('compactSdp', () => {
     expect(() => decodeManualPayload(buildRawToken({ ufrag: 'ab\r\na=evil:1' }), 'offer')).toThrow()
     expect(() => decodeManualPayload(buildRawToken({ ufrag: 'abcd', trailing: [0x00] }), 'offer')).toThrow()
     expect(() => decodeManualPayload(buildRawToken({ ufrag: 'abcd', addrKind: 5 }), 'offer')).toThrow()
+  })
+
+  it('classifies online codes, URLs, offline offers, offline answers, and unknown payloads', () => {
+    const offerSdp = buildSampleSdp({
+      fp: FP_A,
+      setup: 'actpass',
+      ufrag: 'abcd',
+      pwd: 'abcdefghijklmnopqrstuvwx',
+      candidates: ['a=candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host'],
+    })
+    const answerSdp = buildSampleSdp({
+      fp: FP_B,
+      setup: 'active',
+      ufrag: 'wxyz',
+      pwd: 'zyxwvutsrqponmlkjihgfedc',
+      candidates: ['a=candidate:1 1 udp 2122260223 192.168.1.6 50001 typ host'],
+    })
+    const offerToken = encodeCompactSdp('offer', offerSdp)
+    const answerToken = encodeCompactSdp('answer', answerSdp)
+
+    expect(inspectScannedPayload('482910')).toEqual({ kind: 'online-code', code: '482910' })
+    expect(inspectScannedPayload('https://example.com/tools/p2p-transfer/?code=482910')).toEqual({
+      kind: 'online-code',
+      code: '482910',
+    })
+    expect(inspectScannedPayload(offerToken)).toEqual({ kind: 'offline-offer', raw: offerToken })
+    expect(inspectScannedPayload(`https://example.com/tools/p2p-transfer/?manualOffer=${encodeURIComponent(offerToken)}`)).toEqual({
+      kind: 'offline-offer',
+      raw: offerToken,
+    })
+    expect(inspectScannedPayload(answerToken)).toEqual({ kind: 'offline-answer', raw: answerToken })
+    expect(inspectScannedPayload(JSON.stringify({ type: 'offer', sdp: offerSdp })).kind).toBe('offline-offer')
+    expect(inspectScannedPayload('hello world')).toEqual({ kind: 'unknown' })
+    expect(inspectScannedPayload('')).toEqual({ kind: 'unknown' })
   })
 })

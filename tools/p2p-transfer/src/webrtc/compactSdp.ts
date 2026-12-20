@@ -281,7 +281,7 @@ function decodeCompactToken(token: string, expectedType: 'offer' | 'answer'): RT
   if (version !== CODEC_VERSION) throw new Error('不支持的紧凑配对码版本。')
   const role: 'offer' | 'answer' = ((flags >>> 4) & 1) === 1 ? 'answer' : 'offer'
   if (role !== expectedType) {
-    throw new Error(expectedType === 'offer' ? '请提供发起方的邀请码，而非应答码。' : '请提供接收方的应答码，而非邀请码。')
+    throw new Error(expectedType === 'offer' ? '这是回执口令，需要邀请口令。' : '这是邀请口令，需要回执口令。')
   }
   const setup = CODE_TO_SETUP[(flags >>> 5) & 0x03] ?? (role === 'offer' ? 'actpass' : 'active')
   const sctpPort = ((bytes[cursor.offset++]! << 8) | bytes[cursor.offset++]!) >>> 0
@@ -372,12 +372,55 @@ export function decodeManualPayload(raw: string, expectedType: 'offer' | 'answer
   try {
     parsed = JSON.parse(token)
   } catch {
-    throw new Error('配对码格式无效，请确认完整复制了 P2P1 紧凑码或原始 JSON 内容。')
+    throw new Error('口令格式无效，请确认完整复制了对方发送的口令。')
   }
   if (!parsed || typeof parsed !== 'object') throw new Error('握手内容为空。')
   const record = parsed as Record<string, unknown>
   if (record.type !== expectedType || typeof record.sdp !== 'string' || !record.sdp.includes('v=0')) {
-    throw new Error(expectedType === 'offer' ? '请输入有效的邀请码（offer）。' : '请输入有效的应答码（answer）。')
+    throw new Error(expectedType === 'offer' ? '未能识别为有效的邀请口令。' : '未能识别为有效的回执口令。')
   }
   return { type: expectedType, sdp: record.sdp }
+}
+
+export type ScannedPayload =
+  | { kind: 'online-code'; code: string }
+  | { kind: 'offline-offer'; raw: string }
+  | { kind: 'offline-answer'; raw: string }
+  | { kind: 'unknown' }
+
+export function inspectScannedPayload(raw: string): ScannedPayload {
+  const trimmed = raw.trim()
+  if (!trimmed) return { kind: 'unknown' }
+  if (/^\d{6}$/.test(trimmed)) return { kind: 'online-code', code: trimmed }
+
+  let extracted = trimmed
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    try {
+      const url = new URL(trimmed)
+      const code = url.searchParams.get('code')?.trim() ?? ''
+      if (/^\d{6}$/.test(code)) return { kind: 'online-code', code }
+      const offer = url.searchParams.get('manualOffer')?.trim()
+      if (offer) extracted = offer
+      else {
+        const answer = url.searchParams.get('manualAnswer')?.trim()
+        if (answer) extracted = answer
+      }
+    } catch {
+      return { kind: 'unknown' }
+    }
+  }
+
+  try {
+    decodeManualPayload(extracted, 'offer')
+    return { kind: 'offline-offer', raw: extracted }
+  } catch {
+    // Try answer next.
+  }
+
+  try {
+    decodeManualPayload(extracted, 'answer')
+    return { kind: 'offline-answer', raw: extracted }
+  } catch {
+    return { kind: 'unknown' }
+  }
 }

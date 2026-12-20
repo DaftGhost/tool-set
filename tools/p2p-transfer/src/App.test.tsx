@@ -5,6 +5,23 @@ import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { P2pTransferApp } from './App.tsx'
+import { encodeCompactSdp } from './webrtc/compactSdp.ts'
+
+function sampleAnswerToken(): string {
+  const fp = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0').toUpperCase()).join(':')
+  const sdp = [
+    'v=0',
+    'a=ice-ufrag:wxyz',
+    'a=ice-pwd:zyxwvutsrqponmlkjihgfedc',
+    `a=fingerprint:sha-256 ${fp}`,
+    'a=setup:active',
+    'a=mid:0',
+    'a=sctp-port:5000',
+    'a=candidate:1 1 udp 2122260223 192.168.1.9 51234 typ host',
+    '',
+  ].join('\r\n')
+  return encodeCompactSdp('answer', sdp)
+}
 
 afterEach(() => {
   cleanup()
@@ -12,20 +29,38 @@ afterEach(() => {
 })
 
 describe('P2pTransferApp', () => {
-  it('prefills the 6-digit pairing code from URL query and switches to manual mode', async () => {
+  it('shows a focused online join confirmation card when opened with ?code= and cleans the URL', async () => {
     window.history.replaceState({}, '', '/tools/p2p-transfer/?code=482910')
     render(<P2pTransferApp copyText={async () => {}} />)
 
-    const codeInput = screen.getByLabelText('6 位数字配对码') as HTMLInputElement
-    expect(codeInput.value).toBe('482910')
+    expect(screen.getByRole('heading', { name: '加入配对' })).toBeInTheDocument()
+    expect(screen.getByText('482 910')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '立即连接' })).toBeInTheDocument()
+    expect(window.location.search).toBe('')
 
-    await userEvent.click(screen.getByRole('tab', { name: '无服务端手动配对' }))
-    expect(screen.getByRole('button', { name: '1. 生成离线邀请码' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '2. 生成应答码' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '扫码识别邀请码' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '改用其他方式' }))
+    expect(screen.getByRole('button', { name: '生成 6 位配对码' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '扫一扫' })).toBeInTheDocument()
   })
 
-  it('opens manual mode from ?manualOffer query, clears URL query under StrictMode, and opens/closes QR scanner modal safely', async () => {
+  it('shows only two primary actions in offline mode with no exposed textareas, and guides mis-pasted answers', async () => {
+    render(<P2pTransferApp copyText={async () => {}} />)
+
+    await userEvent.click(screen.getByRole('tab', { name: '离线直连' }))
+    expect(screen.getByRole('button', { name: '发起离线连接' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '扫一扫连接' })).toBeInTheDocument()
+    const summary = screen.getByText('无法扫码？手动粘贴口令', { selector: 'summary' })
+    expect(summary.closest('details')).not.toHaveAttribute('open')
+
+    await userEvent.click(summary)
+    expect(summary.closest('details')).toHaveAttribute('open')
+    const input = screen.getByPlaceholderText('粘贴对方发送的邀请链接或口令')
+    await userEvent.type(input, sampleAnswerToken())
+    await userEvent.click(screen.getByRole('button', { name: '识别并继续' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('这是一张回执二维码')
+  })
+
+  it('switches to offline mode from ?manualOffer query under StrictMode, cleans URL, and opens/closes unified scanner', async () => {
     window.history.replaceState({}, '', '/tools/p2p-transfer/?manualOffer=P2P1:sampletoken')
     render(
       <StrictMode>
@@ -33,11 +68,10 @@ describe('P2pTransferApp', () => {
       </StrictMode>,
     )
 
-    expect(screen.getByRole('tab', { name: '无服务端手动配对' })).toHaveAttribute('aria-selected', 'true')
-    expect((screen.getByLabelText('扫码或粘贴收到的邀请码') as HTMLTextAreaElement).value).toBe('P2P1:sampletoken')
+    expect(screen.getByRole('tab', { name: '离线直连' })).toHaveAttribute('aria-selected', 'true')
     expect(window.location.search).toBe('')
 
-    await userEvent.click(screen.getByRole('button', { name: '扫码识别邀请码' }))
+    await userEvent.click(screen.getByRole('button', { name: '扫一扫连接' }))
     expect(screen.getByRole('dialog')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '从图片/截图识别二维码' })).toBeInTheDocument()
 

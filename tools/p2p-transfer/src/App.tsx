@@ -4,11 +4,12 @@ import { HomeOrb } from '../../../shared/home-orb/HomeOrb.tsx'
 import { ComposerBar } from './components/ComposerBar.tsx'
 import { PairingPanel } from './components/PairingPanel.tsx'
 import type { ActiveRoomView, PairingMode } from './components/PairingPanel.tsx'
+import { QrScannerModal } from './components/QrScannerModal.tsx'
 import { SessionStatusBar } from './components/SessionStatusBar.tsx'
 import { TimelineFeed } from './components/TimelineFeed.tsx'
 import { TransferController } from './transfer/transferController.ts'
 import type { TimelineItem } from './transfer/transferController.ts'
-import { COMPACT_SDP_PREFIX } from './webrtc/compactSdp.ts'
+import { COMPACT_SDP_PREFIX, inspectScannedPayload } from './webrtc/compactSdp.ts'
 import { PeerConnectionManager } from './webrtc/peerConnectionManager.ts'
 import type { ConnectionPhase } from './webrtc/peerConnectionManager.ts'
 import { cancelRoom, createRoom, joinRoom, SignalingRequestError } from './webrtc/signalingClient.ts'
@@ -27,16 +28,16 @@ function readInitialManualOffer(): string {
   return raw.startsWith(COMPACT_SDP_PREFIX) ? raw : ''
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
+}
+
 function buildShareUrl(code: string): string {
   const url = new URL(window.location.href)
   url.search = ''
   url.hash = ''
   url.searchParams.set('code', code)
   return url.toString()
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
 }
 
 function buildManualOfferUrl(token: string): string {
@@ -63,7 +64,9 @@ export function P2pTransferApp({
   initialSafetyCode = null,
 }: P2pTransferAppProps) {
   const initialManualOffer = useMemo(() => readInitialManualOffer(), [])
+  const initialJoinCode = useMemo(() => readInitialJoinCode(), [])
   const [mode, setMode] = useState<PairingMode>(() => initialManualOffer ? 'manual' : 'online')
+  const [linkJoinCode, setLinkJoinCode] = useState(initialJoinCode)
   const [phase, setPhase] = useState<ConnectionPhase>(initialPhase)
   const [phaseDetail, setPhaseDetail] = useState('')
   const [busy, setBusy] = useState(false)
@@ -77,8 +80,8 @@ export function P2pTransferApp({
   const [items, setItems] = useState<TimelineItem[]>(initialItems)
   const [manualOffer, setManualOffer] = useState('')
   const [manualAnswer, setManualAnswer] = useState('')
+  const [scanPrompt, setScanPrompt] = useState<'any' | 'answer' | null>(null)
   const [dragActive, setDragActive] = useState(false)
-  const initialJoinCode = useMemo(() => readInitialJoinCode(), [])
 
   const peerRef = useRef<PeerConnectionManager | null>(null)
   const transferRef = useRef<TransferController | null>(null)
@@ -127,6 +130,7 @@ export function P2pTransferApp({
         } else if (nextPhase === 'connected') {
           setError('')
           setActiveRoom(null)
+          setLinkJoinCode('')
           setHasConnectedInSession(true)
         } else if (nextPhase === 'failed' && detail) {
           setError(detail)
@@ -138,40 +142,40 @@ export function P2pTransferApp({
       onSafetyCode: (code) => setSafetyCode(code),
       onRtt: (nextRtt) => setRttMs(nextRtt),
       onPeerOnline: (online) => {
-        if (online) setNotice('对方已进入配对通道，正在建立加密直连…')
+        if (online) setNotice('对方已进入配对，正在建立直连…')
       },
     })
 
     transferRef.current = controller
     peerRef.current = manager
 
+    if (typeof window !== 'undefined' && (window.location.search.includes('manualOffer=') || window.location.search.includes('code='))) {
+      const cleanUrl = new URL(window.location.href)
+      cleanUrl.searchParams.delete('manualOffer')
+      cleanUrl.searchParams.delete('code')
+      window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`)
+    }
+
     let cancelled = false
-    if (initialManualOffer) {
-      if (window.location.search.includes('manualOffer=')) {
-        const cleanUrl = new URL(window.location.href)
-        cleanUrl.searchParams.delete('manualOffer')
-        window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`)
-      }
-      if (typeof RTCPeerConnection !== 'undefined') {
-        setBusy(true)
-        setError('')
-        void manager.acceptManualOffer(initialManualOffer)
-          .then((answer) => {
-            if (!cancelled && peerRef.current === manager && answer) {
-              setManualAnswer(answer)
-            }
-          })
-          .catch((failure: unknown) => {
-            if (!cancelled && peerRef.current === manager) {
-              setError(failure instanceof Error ? failure.message : '解析邀请码失败。')
-            }
-          })
-          .finally(() => {
-            if (!cancelled && peerRef.current === manager) {
-              setBusy(false)
-            }
-          })
-      }
+    if (initialManualOffer && typeof RTCPeerConnection !== 'undefined') {
+      setBusy(true)
+      setError('')
+      void manager.acceptManualOffer(initialManualOffer)
+        .then((answer) => {
+          if (!cancelled && peerRef.current === manager && answer) {
+            setManualAnswer(answer)
+          }
+        })
+        .catch((failure: unknown) => {
+          if (!cancelled && peerRef.current === manager) {
+            setError(failure instanceof Error ? failure.message : '无法解析该邀请二维码。')
+          }
+        })
+        .finally(() => {
+          if (!cancelled && peerRef.current === manager) {
+            setBusy(false)
+          }
+        })
     }
 
     return () => {
@@ -189,7 +193,15 @@ export function P2pTransferApp({
       await copyText(text)
       setNotice(`已复制${label}。`)
     } catch {
-      setError(`复制${label}失败，请手动选中复制。`)
+      setError(`复制${label}失败，请重试。`)
+    }
+  }
+
+  function releasePendingRoom() {
+    const creds = roomCredsRef.current
+    roomCredsRef.current = null
+    if (creds && !hasConnectedInSession) {
+      void cancelRoom(creds.code, creds.peerToken)
     }
   }
 
@@ -231,41 +243,56 @@ export function P2pTransferApp({
   }
 
   function handleDisconnect() {
-    const creds = roomCredsRef.current
-    roomCredsRef.current = null
+    releasePendingRoom()
     peerRef.current?.disconnect()
-    if (creds && !hasConnectedInSession) {
-      void cancelRoom(creds.code, creds.peerToken)
-    }
     transferRef.current?.dispose()
     setHasConnectedInSession(false)
+    setLinkJoinCode('')
     setItems([])
     setManualOffer('')
     setManualAnswer('')
-    setNotice('已断开连接并清理本地临时文件缓存。')
+    setScanPrompt(null)
+    setNotice('已断开连接。')
+  }
+
+  function handleResetManual() {
+    releasePendingRoom()
+    peerRef.current?.disconnect()
+    setManualOffer('')
+    setManualAnswer('')
+    setPhase('idle')
+    setPhaseDetail('')
+    setError('')
+    setNotice('')
   }
 
   async function handleCreateManualOffer() {
+    releasePendingRoom()
     setBusy(true)
     setError('')
+    setNotice('')
+    setManualAnswer('')
     try {
       const offer = await peerRef.current?.createManualOffer()
       if (offer) setManualOffer(offer)
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '生成邀请文本失败。')
+      setError(failure instanceof Error ? failure.message : '生成邀请二维码失败，请重试。')
     } finally {
       setBusy(false)
     }
   }
 
   async function handleAcceptManualOffer(rawOffer: string) {
+    releasePendingRoom()
     setBusy(true)
     setError('')
+    setNotice('')
+    setManualOffer('')
     try {
       const answer = await peerRef.current?.acceptManualOffer(rawOffer)
       if (answer) setManualAnswer(answer)
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '解析邀请文本失败。')
+      setError(failure instanceof Error ? failure.message : '无法解析该邀请二维码。')
     } finally {
       setBusy(false)
     }
@@ -274,13 +301,43 @@ export function P2pTransferApp({
   async function handleApplyManualAnswer(rawAnswer: string) {
     setBusy(true)
     setError('')
+    setNotice('')
     try {
       await peerRef.current?.applyManualAnswer(rawAnswer)
+      setNotice('正在建立直连…')
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '应用应答文本失败。')
+      setError(failure instanceof Error ? failure.message : '无法解析该回执二维码。')
     } finally {
       setBusy(false)
     }
+  }
+
+  function handleSmartPayload(raw: string) {
+    const parsed = inspectScannedPayload(raw)
+    if (parsed.kind === 'online-code') {
+      setManualOffer('')
+      setManualAnswer('')
+      setMode('online')
+      void handleJoinRoom(parsed.code)
+      return
+    }
+    if (parsed.kind === 'offline-offer') {
+      setActiveRoom(null)
+      setSessionRoomCode(null)
+      setLinkJoinCode('')
+      setMode('manual')
+      void handleAcceptManualOffer(parsed.raw)
+      return
+    }
+    if (parsed.kind === 'offline-answer') {
+      if (manualOffer) {
+        void handleApplyManualAnswer(parsed.raw)
+      } else {
+        setError('这是一张回执二维码。请先在当前设备点击“发起离线连接”，或让对方扫描你的二维码。')
+      }
+      return
+    }
+    setError('未能识别该二维码或口令，请确认扫描的是本工具生成的配对二维码。')
   }
 
   function handleSendFiles(files: File[]) {
@@ -297,11 +354,11 @@ export function P2pTransferApp({
       <header className="mb-2 flex items-end justify-between gap-panel max-stack:flex-col max-stack:items-start max-stack:gap-3">
         <div className="home-orb-offset">
           <h1 className="text-display text-ink max-phone:text-display-phone">点对点传输</h1>
-          <p className="mt-2.5 text-body text-muted">两台设备通过轻量配对建立加密直连，实时互传消息与文件，数据不经服务器。</p>
+          <p className="mt-2.5 text-body text-muted">设备间加密直连互传消息与文件，数据不经过服务器。</p>
         </div>
       </header>
 
-      <div className="min-h-control pt-1 pb-2.5 text-value" aria-live="polite">
+      <div className="min-h-control pt-1 pb-2.5 text-center text-value" aria-live="polite">
         {error ? (
           <p className="text-danger" role="alert">{error}</p>
         ) : (
@@ -351,14 +408,14 @@ export function P2pTransferApp({
           mode={mode}
           onModeChange={(nextMode) => {
             if (!hasConnectedInSession && nextMode !== mode) {
-              const creds = roomCredsRef.current
-              roomCredsRef.current = null
+              releasePendingRoom()
               peerRef.current?.disconnect()
-              if (creds) void cancelRoom(creds.code, creds.peerToken)
               setActiveRoom(null)
               setSessionRoomCode(null)
+              setLinkJoinCode('')
               setManualOffer('')
               setManualAnswer('')
+              setScanPrompt(null)
               setPhase('idle')
               setPhaseDetail('')
             }
@@ -367,9 +424,10 @@ export function P2pTransferApp({
             setNotice('')
           }}
           activeRoom={activeRoom}
-          initialJoinCode={initialJoinCode}
+          linkJoinCode={linkJoinCode}
+          onClearLinkJoinCode={() => setLinkJoinCode('')}
           busy={busy}
-          waitingMessage={phase === 'waiting-peer' ? '等待对方加入…' : phase === 'connecting' ? '正在握手建立直连…' : ''}
+          waitingMessage={phase === 'waiting-peer' ? '等待扫描或输入配对码…' : phase === 'connecting' ? '正在建立直连…' : ''}
           onCreateRoom={() => { void handleCreateRoom() }}
           onCancelRoom={handleDisconnect}
           onJoinRoom={(code) => { void handleJoinRoom(code) }}
@@ -377,16 +435,34 @@ export function P2pTransferApp({
           manualOffer={manualOffer}
           manualOfferShareUrl={buildManualOfferUrl(manualOffer)}
           manualAnswer={manualAnswer}
-          initialManualOffer={initialManualOffer}
+          manualStatus={phase === 'failed' ? 'failed' : phase === 'connecting' ? 'connecting' : 'idle'}
           onCreateManualOffer={() => { void handleCreateManualOffer() }}
-          onAcceptManualOffer={(raw) => { void handleAcceptManualOffer(raw) }}
-          onApplyManualAnswer={(raw) => { void handleApplyManualAnswer(raw) }}
+          onOpenScanner={(prompt) => {
+            setError('')
+            setScanPrompt(prompt)
+          }}
+          onSmartPayload={handleSmartPayload}
+          onResetManual={handleResetManual}
+        />
+      )}
+
+      {scanPrompt && !inSession && (
+        <QrScannerModal
+          title={scanPrompt === 'answer' ? '扫回执二维码' : '扫一扫连接'}
+          hint={scanPrompt === 'answer'
+            ? '对准对方屏幕上的回执二维码，识别后自动建立连接。'
+            : '对准对方屏幕上的配对二维码，识别后自动处理下一步。'}
+          onClose={() => setScanPrompt(null)}
+          onScan={(value) => {
+            setScanPrompt(null)
+            handleSmartPayload(value)
+          }}
         />
       )}
 
       <footer className="mt-panel flex flex-wrap justify-between gap-2.5 text-ui text-muted">
-        <span>消息与文件通过 WebRTC DTLS 端到端加密直连传输，服务器仅转发配对信令。</span>
-        <span>单文件上限 256 MB · 接收方确认后才开始传输。</span>
+        <span>消息与文件端到端加密直连，不经服务器存储或转发。</span>
+        <span>单文件上限 256 MB · 接收确认后开始传输。</span>
       </footer>
     </main>
   )
