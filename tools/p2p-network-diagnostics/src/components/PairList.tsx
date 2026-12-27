@@ -30,11 +30,10 @@ export function PairList({ selectedMember, members, pairs, onRetestPair }: PairL
     <section className="rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-4" aria-label="成员配对延迟范围">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="m-0 text-section text-ink">{selectedMember.displayName} 的连接配对</h2>
-        <p className="m-0 text-meta text-muted">默认仅显示本次已测通候选路径的典型延迟范围；展开可查看双向完整明细。</p>
       </div>
 
       {peers.length === 0 ? (
-        <p className="mt-4 text-body text-muted">当前房间内暂无其他成员。分享房间 ID 邀请队友加入后即可自动配对诊断。</p>
+        <p className="mt-4 text-body text-muted">暂无其他成员</p>
       ) : (
         <ul className="mt-4 grid gap-2.5 p-0" style={{ listStyle: 'none' }}>
           {peers.map((peer) => {

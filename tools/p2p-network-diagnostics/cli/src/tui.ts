@@ -117,7 +117,7 @@ export function renderTuiFrame(state: TuiState, columns = 80): string {
   if (state.activeView === 'status') {
     lines.push(row(`当前视图: 房间状态`))
     lines.push(row(`房间 ID: ${state.roomId}`))
-    lines.push(row(`当前成员: ${state.memberCount} 人（上限 8 人由后端强校验，非预期人数）`))
+    lines.push(row(`当前成员: ${state.memberCount} 人`))
     lines.push(row(`30s 重进复用配对数: ${state.reusedPairsCount}`))
     if (state.statusHint) lines.push(row(`提示: ${state.statusHint}`))
   } else if (state.activeView === 'results') {
@@ -150,7 +150,6 @@ export function renderTuiFrame(state: TuiState, columns = 80): string {
     }
   }
 
-  lines.push(row('说明: 每完成一条路径即实时上报服务端并刷新网页；按 [5] 或 Ctrl+C 退出。'))
   lines.push(bot)
   return lines.join('\n')
 }

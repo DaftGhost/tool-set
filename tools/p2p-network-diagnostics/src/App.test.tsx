@@ -4,6 +4,7 @@ import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MemberSnapshot, ProbePathSnapshot, RoomSnapshot } from '../shared/protocol.ts'
+import App from './App.tsx'
 import { PairList } from './components/PairList.tsx'
 import { RoomHeader } from './components/RoomHeader.tsx'
 import { TopologyGraph } from './components/TopologyGraph.tsx'
@@ -100,9 +101,10 @@ describe('P2P network diagnostics Web UI', () => {
     expect(screen.getByText('RTT P50：24.5 ms')).toBeInTheDocument()
   })
 
-  it('switches selected member in TopologyGraph and renders current count without N/8', async () => {
+  it('switches selected member in TopologyGraph and supports inline rename without N/8', async () => {
     const user = userEvent.setup()
     const onSelect = vi.fn()
+    const onRename = vi.fn(async () => null)
     render(
       <>
         <RoomHeader
@@ -110,6 +112,7 @@ describe('P2P network diagnostics Web UI', () => {
           memberCount={2}
           isHost={true}
           selfCliConnected={true}
+          onRenameSelf={onRename}
           onRetestAll={vi.fn()}
           onLeave={vi.fn()}
           onCloseRoom={vi.fn()}
@@ -125,7 +128,27 @@ describe('P2P network diagnostics Web UI', () => {
     )
     expect(screen.getByText('当前成员：2 人')).toBeInTheDocument()
     expect(screen.queryByText('2/8')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Alice\s*编辑/ }))
+    const input = screen.getByLabelText('编辑昵称')
+    await user.clear(input)
+    await user.type(input, 'Alice-PC')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(onRename).toHaveBeenCalledWith('Alice-PC')
     await user.click(screen.getByRole('button', { name: /Bob/ }))
     expect(onSelect).toHaveBeenCalledWith('m_b')
+  })
+
+  it('renders a minimal lobby with prefilled editable nickname and no explanatory copy', async () => {
+    const user = userEvent.setup()
+    render(<App />)
+    const nicknameInput = screen.getByLabelText('昵称') as HTMLInputElement
+    expect(nicknameInput.value.length).toBeGreaterThan(0)
+    await user.clear(nicknameInput)
+    await user.type(nicknameInput, 'Custom-PC')
+    expect(nicknameInput.value).toBe('Custom-PC')
+    expect(screen.getByRole('button', { name: '创建房间' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '创建诊断房间' })).not.toBeInTheDocument()
+    expect(screen.getByPlaceholderText('输入房间 ID')).toBeInTheDocument()
+    expect(screen.queryByText(/面向游戏联机前/)).not.toBeInTheDocument()
   })
 })

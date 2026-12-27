@@ -10,6 +10,11 @@
 @import "../../../shared/home-orb/home-orb.css";
 
 @layer base {
+  html,
+  body {
+    overflow-x: hidden;
+  }
+
   h1,
   h2,
   h3,
@@ -30,24 +35,39 @@
 }
 
 @utility lobby-card {
-  width: min(100%, 560px);
+  width: min(100%, 480px);
   margin-inline: auto;
+}
+
+@utility room-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--spacing-section);
 }
 
 @utility topology-canvas {
   width: 100%;
-  max-width: 680px;
   height: auto;
-  margin-inline: auto;
   display: block;
+  margin-inline: auto;
+}
+
+@utility topology-compact {
+  max-height: 170px;
+}
+
+@utility topology-mesh {
+  max-height: 320px;
 }
 
 @utility command-box {
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--text-label);
   line-height: 1.5;
-  overflow-x: auto;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 @utility metric-tabular {
@@ -60,7 +80,14 @@
   flex-shrink: 0;
 }
 
-@utility detail-table {
-  width: 100%;
-  border-collapse: collapse;
+@utility path-row-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.1fr) auto minmax(0, 1.2fr) minmax(0, 1.2fr);
+  gap: var(--spacing-3);
+  align-items: start;
+
+  @media (width < theme(--breakpoint-stack)) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--spacing-2);
+  }
 }

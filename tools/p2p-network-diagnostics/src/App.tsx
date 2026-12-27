@@ -1,16 +1,24 @@
 import { useEffect, useState } from 'react'
-import { SiteHome } from '../../../shared/home-orb/siteHome.ts'
+import { HomeOrb } from '../../../shared/home-orb/HomeOrb.tsx'
 import { PairList } from './components/PairList.tsx'
 import { RoomHeader } from './components/RoomHeader.tsx'
 import { TopologyGraph } from './components/TopologyGraph.tsx'
 import { useRoomSession } from './hooks/useRoomSession.ts'
+import { loadOrGenerateNickname, refineStoredNicknameIfAuto, saveCustomNickname } from './utils/deviceName.ts'
 
 export default function App() {
   const room = useRoomSession()
-  const [displayName, setDisplayName] = useState('')
+  const [nickname, setNickname] = useState(() => loadOrGenerateNickname().nickname)
   const [joinRoomId, setJoinRoomId] = useState('')
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null)
-  const homeHref = SiteHome.href(typeof window !== 'undefined' ? window.location.pathname : '/')
+
+  useEffect(() => {
+    let cancelled = false
+    void refineStoredNicknameIfAuto().then((refined) => {
+      if (!cancelled && refined) setNickname(refined)
+    })
+    return () => { cancelled = true }
+  }, [])
 
   const members = room.snapshot?.members ?? []
   const selfMemberId = room.snapshot?.selfMemberId ?? room.session?.memberId ?? ''
@@ -29,91 +37,88 @@ export default function App() {
   const selfMember = members.find((m) => m.memberId === selfMemberId) ?? null
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas text-ink">
-      <a className="home-orb" href={homeHref} aria-label={SiteHome.label}>
-        <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none">
-          <path d="M15 6 9 12l6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </a>
+    <div className="min-h-screen bg-canvas text-ink">
+      <HomeOrb />
 
-      <main className="page-frame flex-1 pt-block pb-footer max-stack:pt-block-stack max-phone:pt-gutter">
+      <main className="mx-auto w-full max-w-page px-gutter pt-gutter pb-panel max-stack:px-gutter-stack max-phone:px-gutter-phone max-phone:pt-5 max-phone:pb-5">
         {!room.session ? (
-          <section className="lobby-card rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-4" aria-labelledby="diag-title">
-            <h1 id="diag-title" className="m-0 text-display text-ink max-phone:text-display-phone">P2P 网络诊断</h1>
-            <p className="mt-3 text-body text-muted">
-              面向游戏联机前的纯 UDP 直连路径诊断。创建或加入房间后，运行网页给出的 npx 命令即可发现并比较成员间所有兼容路径。
-            </p>
+          <div className="grid gap-section pt-block max-phone:pt-gutter">
+            <header className="lobby-card home-orb-offset">
+              <h1 id="diag-title" className="m-0 text-display text-ink max-phone:text-display-phone">P2P 网络诊断</h1>
+            </header>
 
-            {room.closedReason && (
-              <p className="mt-4 rounded-inset border border-warn-line bg-warn-bg px-3 py-2 text-ui text-warn" role="status">
-                {room.closedReason}
-              </p>
-            )}
-            {room.error && (
-              <p className="mt-4 rounded-inset border border-clay bg-clay-soft px-3 py-2 text-ui text-danger" role="alert">
-                {room.error}
-              </p>
-            )}
+            <section className="lobby-card rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-4" aria-labelledby="diag-title">
+              {room.closedReason && (
+                <p className="mb-3 rounded-inset border border-warn-line bg-warn-bg px-3 py-2 text-ui text-warn" role="status">
+                  {room.closedReason}
+                </p>
+              )}
+              {room.error && (
+                <p className="mb-3 rounded-inset border border-clay bg-clay-soft px-3 py-2 text-ui text-danger" role="alert">
+                  {room.error}
+                </p>
+              )}
 
-            <label className="mt-5 grid gap-1.5 text-label font-semibold text-muted" htmlFor="player-name">
-              <span>显示昵称（可选）</span>
-              <input
-                id="player-name"
-                className="min-h-control rounded-control border border-line bg-surface px-3 text-value text-ink"
-                type="text"
-                maxLength={24}
-                placeholder="例如：Player-A"
-                value={displayName}
-                onChange={(event) => setDisplayName(event.target.value)}
-              />
-            </label>
+              <label className="grid gap-1.5 text-label font-semibold text-muted" htmlFor="nickname-input">
+                <span>昵称</span>
+                <input
+                  id="nickname-input"
+                  className="min-h-control w-full rounded-control border border-line bg-surface px-3 text-value text-ink"
+                  type="text"
+                  maxLength={24}
+                  value={nickname}
+                  onChange={(event) => {
+                    const value = event.target.value
+                    setNickname(value)
+                    if (value.trim() !== '') saveCustomNickname(value)
+                  }}
+                />
+              </label>
 
-            <div className="mt-4 flex flex-wrap gap-3">
               <button
                 type="button"
-                className="min-h-control flex-1 rounded-control border border-primary bg-primary px-4 text-label font-bold text-on-deep transition-colors hover:bg-primary-deep"
-                onClick={() => void room.createRoom(displayName)}
+                className="mt-4 min-h-control w-full rounded-control border border-primary bg-primary px-4 text-label font-bold text-on-deep transition-colors hover:bg-primary-deep"
+                onClick={() => void room.createRoom(nickname)}
               >
-                创建诊断房间
+                创建房间
               </button>
-            </div>
 
-            <form
-              className="mt-5 border-t border-line-soft pt-4"
-              onSubmit={(event) => {
-                event.preventDefault()
-                void room.joinRoom(joinRoomId, displayName)
-              }}
-            >
-              <label className="grid gap-1.5 text-label font-semibold text-muted" htmlFor="room-id-input">
-                <span>或加入已有房间</span>
+              <form
+                className="mt-4 border-t border-line-soft pt-4"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void room.joinRoom(joinRoomId, nickname)
+                }}
+              >
                 <div className="flex gap-2 max-phone:flex-col">
                   <input
                     id="room-id-input"
-                    className="min-h-control flex-1 rounded-control border border-line bg-surface px-3 font-mono text-value text-ink"
+                    aria-label="房间 ID"
+                    className="min-h-control min-w-0 flex-1 rounded-control border border-line bg-surface px-3 font-mono text-value text-ink"
                     type="text"
-                    placeholder="输入房间 ID（如 r_a1b2c3d4e5）"
+                    placeholder="输入房间 ID"
                     value={joinRoomId}
                     onChange={(event) => setJoinRoomId(event.target.value)}
                   />
                   <button
                     type="submit"
-                    className="min-h-control rounded-control border border-line bg-primary-soft px-4 text-label font-bold text-primary-deep transition-colors hover:bg-primary-soft-hover"
+                    className="min-h-control shrink-0 rounded-control border border-line bg-primary-soft px-4 text-label font-bold text-primary-deep transition-colors hover:bg-primary-soft-hover"
                   >
                     加入房间
                   </button>
                 </div>
-              </label>
-            </form>
-          </section>
+              </form>
+            </section>
+          </div>
         ) : (
-          <div className="grid gap-section">
+          <div className="room-stack min-w-0">
             <RoomHeader
               session={room.session}
               memberCount={Math.max(1, members.length)}
               isHost={selfMember?.isHost ?? false}
               selfCliConnected={selfMember?.cliConnected ?? false}
               wsConnectionState={room.connectionState}
+              onRenameSelf={room.renameSelf}
               onRetestAll={() => void room.triggerRetest()}
               onLeave={() => void room.leaveRoom()}
               onCloseRoom={() => void room.closeRoom()}

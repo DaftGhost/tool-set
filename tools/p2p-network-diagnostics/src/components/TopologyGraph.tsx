@@ -10,17 +10,47 @@ interface TopologyGraphProps {
   onSelectMember: (memberId: string) => void
 }
 
-const VIEW_SIZE = 520
-const CENTER = VIEW_SIZE / 2
-const RADIUS = 176
+interface TopologyLayout {
+  width: number
+  height: number
+  compact: boolean
+  positions: { x: number; y: number }[]
+}
 
-function memberPosition(index: number, total: number): { x: number; y: number } {
-  if (total === 1) return { x: CENTER, y: CENTER }
-  const angle = -Math.PI / 2 + (index * 2 * Math.PI) / total
-  return {
-    x: CENTER + Math.cos(angle) * RADIUS,
-    y: CENTER + Math.sin(angle) * RADIUS,
+function buildLayout(total: number): TopologyLayout {
+  if (total <= 1) {
+    return {
+      width: 420,
+      height: 140,
+      compact: true,
+      positions: [{ x: 210, y: 58 }],
+    }
   }
+  if (total === 2) {
+    return {
+      width: 520,
+      height: 140,
+      compact: true,
+      positions: [
+        { x: 130, y: 58 },
+        { x: 390, y: 58 },
+      ],
+    }
+  }
+  const width = 640
+  const height = 300
+  const cx = width / 2
+  const cy = height / 2 - 6
+  const rx = 220
+  const ry = 92
+  const positions = Array.from({ length: total }, (_, index) => {
+    const angle = -Math.PI / 2 + (index * 2 * Math.PI) / total
+    return {
+      x: cx + Math.cos(angle) * rx,
+      y: cy + Math.sin(angle) * ry,
+    }
+  })
+  return { width, height, compact: false, positions }
 }
 
 export function TopologyGraph({
@@ -31,16 +61,22 @@ export function TopologyGraph({
   onSelectMember,
 }: TopologyGraphProps) {
   const pairMap = new Map(pairs.map((pair) => [pair.pairKey, pair]))
-  const positions = members.map((_, idx) => memberPosition(idx, members.length))
+  const layout = buildLayout(members.length)
+  const { positions } = layout
 
   return (
-    <section className="rounded-panel border border-line bg-surface p-panel shadow-panel max-phone:p-4" aria-label="成员网状拓扑图">
+    <section className="min-w-0 rounded-panel border border-line bg-surface p-4 shadow-panel" aria-label="成员网状拓扑图">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="m-0 text-section text-ink">网状拓扑</h2>
-        <p className="m-0 text-meta text-muted">默认选中自己；点击任意成员头像切换高亮路径与下方配对列表。</p>
       </div>
 
-      <svg className="topology-canvas mt-3" viewBox={`0 0 ${VIEW_SIZE} ${VIEW_SIZE}`} role="img" aria-label="房间成员 P2P 连接拓扑">
+      <svg
+        className={`topology-canvas mt-2 ${layout.compact ? 'topology-compact' : 'topology-mesh'}`}
+        viewBox={`0 0 ${layout.width} ${layout.height}`}
+        preserveAspectRatio="xMidYMid meet"
+        role="img"
+        aria-label="房间成员 P2P 连接拓扑"
+      >
         {members.map((memberA, i) => (
           members.slice(i + 1).map((memberB, offset) => {
             const j = i + 1 + offset
@@ -102,25 +138,27 @@ export function TopologyGraph({
               }}
             >
               {isSelected && (
-                <circle r={34} fill="var(--color-primary-soft)" stroke="var(--color-primary)" strokeWidth={2.5} />
+                <circle r={32} fill="var(--color-primary-soft)" stroke="var(--color-primary)" strokeWidth={2.5} />
               )}
-              <circle r={26} fill={avatarColor} stroke="var(--color-surface)" strokeWidth={3} />
+              <circle r={24} fill={avatarColor} stroke="var(--color-surface)" strokeWidth={3} />
               <text
-                y={6}
+                y={5}
                 textAnchor="middle"
                 fill="var(--color-on-deep)"
                 style={{ fontSize: 'var(--text-heading)', fontWeight: 700 }}
               >
                 {initial}
               </text>
-              {!member.cliConnected && (
-                <circle cx={19} cy={-19} r={7} fill="var(--color-quiet)" stroke="var(--color-surface)" strokeWidth={2} />
-              )}
-              {member.cliConnected && (
-                <circle cx={19} cy={-19} r={7} fill="var(--color-primary)" stroke="var(--color-surface)" strokeWidth={2} />
-              )}
+              <circle
+                cx={18}
+                cy={-18}
+                r={6.5}
+                fill={member.cliConnected ? 'var(--color-primary)' : 'var(--color-quiet)'}
+                stroke="var(--color-surface)"
+                strokeWidth={2}
+              />
               <text
-                y={46}
+                y={44}
                 textAnchor="middle"
                 fill="var(--color-ink)"
                 style={{ fontSize: 'var(--text-label)', fontWeight: isSelected ? 700 : 500 }}
@@ -129,7 +167,7 @@ export function TopologyGraph({
               </text>
               {!member.cliConnected && (
                 <text
-                  y={61}
+                  y={58}
                   textAnchor="middle"
                   fill="var(--color-muted)"
                   style={{ fontSize: 'var(--text-meta)' }}
