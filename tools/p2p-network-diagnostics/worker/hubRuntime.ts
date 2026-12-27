@@ -21,7 +21,8 @@ export class DiagHubRuntime {
   readonly maxRooms: number
   readonly maxMembers: number
   readonly maxConcurrency: number
-  readonly idleTtlMs: number
+  readonly maxTtlMs: number
+  readonly emptyTtlMs: number
   readonly rejoinGraceMs: number
   readonly reusedPeersByMember = new Map<string, Set<string>>()
 
@@ -31,7 +32,8 @@ export class DiagHubRuntime {
     maxRooms: number
     maxMembers: number
     maxConcurrency: number
-    idleTtlMs: number
+    maxTtlMs: number
+    emptyTtlMs: number
     rejoinGraceMs: number
   }) {
     this.ctx = options.ctx
@@ -39,7 +41,8 @@ export class DiagHubRuntime {
     this.maxRooms = options.maxRooms
     this.maxMembers = options.maxMembers
     this.maxConcurrency = options.maxConcurrency
-    this.idleTtlMs = options.idleTtlMs
+    this.maxTtlMs = options.maxTtlMs
+    this.emptyTtlMs = options.emptyTtlMs
     this.rejoinGraceMs = options.rejoinGraceMs
   }
 
@@ -102,15 +105,30 @@ export class DiagHubRuntime {
     return true
   }
 
+  refreshRoomExpiry(roomId: string): number | null {
+    const room = this.getRoom(roomId)
+    if (!room) return null
+    const hardCap = room.created_at + this.maxTtlMs
+    const activeRow = this.sql.exec<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM members WHERE room_id = ? AND status = 'active'",
+      roomId,
+    ).toArray()[0]
+    const nextExpires = Number(activeRow?.cnt ?? 0) === 0
+      ? Math.min(hardCap, this.now() + this.emptyTtlMs)
+      : hardCap
+    this.sql.exec('UPDATE rooms SET expires_at = ? WHERE room_id = ?', nextExpires, roomId)
+    return nextExpires
+  }
+
   touchRoom(roomId: string): void {
     const now = this.now()
     this.sql.exec(
-      'UPDATE rooms SET last_active_at = ?, updated_at = ?, expires_at = ? WHERE room_id = ?',
+      'UPDATE rooms SET last_active_at = ?, updated_at = ? WHERE room_id = ?',
       now,
       now,
-      now + this.idleTtlMs,
       roomId,
     )
+    this.refreshRoomExpiry(roomId)
   }
 
   loadReusedPeers(roomId: string, memberId: string): Set<string> {
@@ -200,6 +218,7 @@ export class DiagHubRuntime {
         // Ignore already-closed sockets.
       }
     }
+    this.sql.exec('DELETE FROM pending_pairs WHERE room_id = ?', roomId)
     this.sql.exec('DELETE FROM probe_paths WHERE room_id = ?', roomId)
     this.sql.exec('DELETE FROM candidates WHERE room_id = ?', roomId)
     this.sql.exec('DELETE FROM members WHERE room_id = ?', roomId)
@@ -207,6 +226,10 @@ export class DiagHubRuntime {
     for (const key of this.reusedPeersByMember.keys()) {
       if (key.startsWith(`${roomId}:`)) this.reusedPeersByMember.delete(key)
     }
+  }
+
+  clearPendingPairsForMember(roomId: string, memberId: string): void {
+    this.sql.exec('DELETE FROM pending_pairs WHERE room_id = ? AND (member_a = ? OR member_b = ?)', roomId, memberId, memberId)
   }
 
   cancelActivePathsForMember(roomId: string, memberId: string, reason: string): void {
@@ -294,7 +317,13 @@ export class DiagHubRuntime {
   async runAlarmMaintenance(): Promise<void> {
     const now = this.now()
     const expiredRooms = this.sql.exec<RoomRow>('SELECT * FROM rooms WHERE expires_at <= ?', now).toArray()
-    for (const room of expiredRooms) this.destroyRoom(room.room_id, 'idle-timeout')
+    for (const room of expiredRooms) {
+      const activeRow = this.sql.exec<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM members WHERE room_id = ? AND status = 'active'",
+        room.room_id,
+      ).toArray()[0]
+      this.destroyRoom(room.room_id, Number(activeRow?.cnt ?? 0) === 0 ? 'idle-timeout' : 'expired')
+    }
 
     const expiredMembers = this.sql.exec<MemberRow>(
       "SELECT * FROM members WHERE status = 'left' AND purge_at IS NOT NULL AND purge_at <= ?",

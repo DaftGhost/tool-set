@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_MAX_MEMBERS, DEFAULT_MAX_ROOMS, REJOIN_GRACE_MS, ROOM_IDLE_TTL_MS, WS_AUTH_PROTOCOL_PREFIX, WS_WEB_SUBPROTOCOL } from '../shared/constants.ts'
+import { DEFAULT_MAX_MEMBERS, DEFAULT_MAX_ROOMS, REJOIN_GRACE_MS, WS_AUTH_PROTOCOL_PREFIX, WS_WEB_SUBPROTOCOL } from '../shared/constants.ts'
 import type { ServerToCliMessage, ServerToWebMessage } from '../shared/protocol.ts'
 import { P2pDiagHub } from './diagHub.ts'
 import type { HubStateLike } from './diagHub.ts'
@@ -164,24 +164,6 @@ describe('P2pDiagHub single-instance SQLite Durable Object', () => {
     }))
     expect(okRename.status).toBe(200)
     expect(webHost.messages<ServerToWebMessage>().some((m) => m.type === 'member_renamed' && m.memberId === bob.data.memberId && m.displayName === 'Studio-PC')).toBe(true)
-  })
-
-  it('destroys rooms after 5 minutes of inactivity via alarm()', async () => {
-    const h = createHarness()
-    const created = await h.createRoom('Host')
-    const webWs = await h.connectWeb(created.data.roomId, created.data.webToken)
-    expect(h.getAlarm()).not.toBeNull()
-
-    h.advance(ROOM_IDLE_TTL_MS - 1000)
-    await h.hub.alarm()
-    expect(webWs.closed).toBe(false)
-
-    h.advance(2000)
-    await h.hub.alarm()
-    expect(webWs.closed).toBe(true)
-    expect(webWs.messages<ServerToWebMessage>().some((m) => m.type === 'room_closed' && m.reason === 'idle-timeout')).toBe(true)
-    const count = h.db.prepare('SELECT COUNT(*) AS cnt FROM rooms').get() as { cnt: number }
-    expect(count.cnt).toBe(0)
   })
 
   it('keeps member data visible when CLI exits, and hides member immediately on leave', async () => {
@@ -352,5 +334,69 @@ describe('P2pDiagHub single-instance SQLite Durable Object', () => {
       body: JSON.stringify({ displayName: 'Alice' }),
     }))
     expect(res.status).toBe(201)
+  })
+
+  it('refreshes both involved sides for new and retested pairs while leaving unrelated pairs untouched', async () => {
+    const h = createHarness()
+    const a = await h.createRoom('A')
+    const b = await h.joinRoom(a.data.roomId, 'B')
+    const c = await h.joinRoom(a.data.roomId, 'C')
+    const cliA = await h.connectCli(a.data.roomId, h.extractCliToken(a.data.cliCommand))
+    const cliB = await h.connectCli(a.data.roomId, h.extractCliToken(b.data.cliCommand))
+    const hello = (d: string) => JSON.stringify({ type: 'cli_hello', cliVersion: '0.1.0', deviceName: d, platform: 'linux', arch: 'x64', nodeVersion: '24' })
+    const cand = (id: string, port: number, gen: number) => JSON.stringify({ type: 'candidates_update', generation: gen, candidates: [{ candidateId: id, ip: '192.168.1.2', port, family: 4, kind: 'physical', networkLabel: 'eth0' }] })
+    const refs = (ws: MockSocket) => ws.messages<ServerToCliMessage>().filter((m) => m.type === 'refresh_candidates')
+    const pairState = (m1: string, m2: string) => (h.db.prepare('SELECT state FROM probe_paths WHERE pair_key = ?').get([m1, m2].sort().join('|')) as { state: string } | undefined)?.state
+
+    await h.hub.webSocketMessage(cliA, hello('PC-A'))
+    expect(refs(cliA)).toHaveLength(0)
+    await h.hub.webSocketMessage(cliB, hello('PC-B'))
+    expect(refs(cliA)).toHaveLength(1)
+    expect(refs(cliB)).toHaveLength(1)
+    const g1 = refs(cliB)[0]!.type === 'refresh_candidates' ? refs(cliB)[0]!.generation : 1
+    await h.hub.webSocketMessage(cliA, cand(`a_g${g1}`, 40001, g1))
+    expect(pairState(a.data.memberId, b.data.memberId)).toBeUndefined()
+    await h.hub.webSocketMessage(cliB, cand(`b_g${g1}`, 40002, g1))
+    expect(pairState(a.data.memberId, b.data.memberId)).toBe('running')
+    h.db.exec("UPDATE probe_paths SET state = 'reachable'")
+
+    // C joins: A, B, C refresh for A<->C and B<->C; finished A<->B stays reachable.
+    const cliC = await h.connectCli(a.data.roomId, h.extractCliToken(c.data.cliCommand))
+    await h.hub.webSocketMessage(cliC, hello('PC-C'))
+    const g2 = refs(cliC)[0]!.type === 'refresh_candidates' ? refs(cliC)[0]!.generation : 2
+    await h.hub.webSocketMessage(cliA, cand(`a_g${g2}`, 40011, g2))
+    await h.hub.webSocketMessage(cliB, cand(`b_g${g2}`, 40012, g2))
+    await h.hub.webSocketMessage(cliC, cand(`c_g${g2}`, 40013, g2))
+    expect(pairState(a.data.memberId, b.data.memberId)).toBe('reachable')
+    expect(pairState(a.data.memberId, c.data.memberId)).toBe('running')
+    h.db.exec("UPDATE probe_paths SET state = 'reachable'")
+
+    // Full self retest from A leaves B<->C untouched.
+    const fullRes = await h.hub.fetch(new Request(`https://p2p-diag.internal/rooms/${a.data.roomId}/retest`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${a.data.webToken}` }, body: '{}' }))
+    expect(fullRes.status).toBe(200)
+    expect(pairState(b.data.memberId, c.data.memberId)).toBe('reachable')
+    const g3 = refs(cliA).at(-1)!.type === 'refresh_candidates' ? (refs(cliA).at(-1) as { generation: number }).generation : 3
+    await h.hub.webSocketMessage(cliA, cand(`a_g${g3}`, 41001, g3))
+    await h.hub.webSocketMessage(cliB, cand(`b_g${g3}`, 41002, g3))
+    await h.hub.webSocketMessage(cliC, cand(`c_g${g3}`, 41003, g3))
+    h.db.exec("UPDATE probe_paths SET state = 'reachable'")
+
+    // Single-pair retest A<->B refreshes ONLY A and B (not C) and waits for both.
+    const cRefsBefore = refs(cliC).length
+    const pairRes = await h.hub.fetch(new Request(`https://p2p-diag.internal/rooms/${a.data.roomId}/retest`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${a.data.webToken}` }, body: JSON.stringify({ targetMemberId: b.data.memberId }) }))
+    expect(pairRes.status).toBe(200)
+    expect(refs(cliC)).toHaveLength(cRefsBefore)
+    const g4 = refs(cliA).at(-1)!.type === 'refresh_candidates' ? (refs(cliA).at(-1) as { generation: number }).generation : 4
+    await h.hub.webSocketMessage(cliA, cand(`a_g${g4}`, 42001, g4))
+    expect(pairState(a.data.memberId, b.data.memberId)).toBeUndefined()
+    await h.hub.webSocketMessage(cliB, cand(`b_g${g4}`, 42002, g4))
+    expect(pairState(a.data.memberId, b.data.memberId)).toBe('running')
+    expect(pairState(a.data.memberId, c.data.memberId)).toBe('reachable')
+    expect(pairState(b.data.memberId, c.data.memberId)).toBe('reachable')
+
+    // Offline peer rejects single-pair retest with 409.
+    await h.hub.webSocketMessage(cliB, JSON.stringify({ type: 'cli_graceful_disconnect', reason: 'tui-exit' }))
+    const offRes = await h.hub.fetch(new Request(`https://p2p-diag.internal/rooms/${a.data.roomId}/retest`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${a.data.webToken}` }, body: JSON.stringify({ targetMemberId: b.data.memberId }) }))
+    expect(offRes.status).toBe(409)
   })
 })

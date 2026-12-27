@@ -1,4 +1,4 @@
-import { API_PREFIX, STUN_SERVERS, TOOL_VERSION } from '../../shared/constants.ts'
+import { API_PREFIX, STUN_SERVERS, TOOL_VERSION, WS_HEARTBEAT_INTERVAL_MS } from '../../shared/constants.ts'
 import type { CliToServerMessage, DisconnectReason, ServerToCliMessage } from '../../shared/protocol.ts'
 import { getDeviceName } from './network.ts'
 import { CandidateSocketPool, runUdpPathProbe } from './probeEngine.ts'
@@ -30,13 +30,15 @@ export interface ClientUiSnapshot {
 export class DiagRoomClient {
   private readonly options: RoomClientOptions
   private readonly pool = new CandidateSocketPool()
-  private readonly runningProbes = new Map<string, { controller: AbortController; progress: ProbeProgressUpdate }>()
+  private readonly runningProbes = new Map<string, { sessionId: string; localCandidateId: string; controller: AbortController; progress: ProbeProgressUpdate }>()
   private ws: WebSocket | null = null
   private closing = false
   private memberId = ''
   private displayName = '连接中…'
   private readonly deviceName = getDeviceName()
   private memberCount = 1
+  private currentGeneration = 0
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private reusedPairsCount = 0
   private completedPathsInBatch = 0
   private totalPathsInBatch = 0
@@ -59,6 +61,13 @@ export class DiagRoomClient {
       activeProbes: [...this.runningProbes.values()].map((item) => item.progress),
       statusHint: this.statusHint,
     })
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
   }
 
   private send(message: CliToServerMessage): void {
@@ -90,10 +99,14 @@ export class DiagRoomClient {
         nodeVersion: process.versions.node,
         maxConcurrency: this.options.maxConcurrency,
       })
+      this.clearHeartbeat()
+      this.heartbeatTimer = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) socket.send('ping')
+      }, WS_HEARTBEAT_INTERVAL_MS)
     })
 
     socket.addEventListener('message', (event) => {
-      if (typeof event.data !== 'string') return
+      if (typeof event.data !== 'string' || event.data === 'pong') return
       try {
         const msg = JSON.parse(event.data) as ServerToCliMessage
         void this.handleMessage(msg)
@@ -103,6 +116,7 @@ export class DiagRoomClient {
     })
 
     socket.addEventListener('close', () => {
+      this.clearHeartbeat()
       this.emitState('disconnected')
       if (!this.closing) {
         this.options.storage.log('WARN', '房间连接已断开。')
@@ -114,8 +128,13 @@ export class DiagRoomClient {
     })
   }
 
+  private getInUseCandidateIds(): Set<string> {
+    return new Set([...this.runningProbes.values()].map((item) => item.localCandidateId))
+  }
+
   private async refreshCandidates(generation: number): Promise<void> {
     if (!this.memberId) return
+    this.currentGeneration = Math.max(this.currentGeneration, generation)
     this.statusHint = `正在枚举本地网络与获取 STUN 公网映射 (批次 #${generation})…`
     this.emitState('connected')
     const candidates = await this.pool.discoverAndBind(
@@ -123,7 +142,9 @@ export class DiagRoomClient {
       generation,
       this.stunServers,
       (level, message) => this.options.storage.log(level, message),
+      this.getInUseCandidateIds(),
     )
+    this.pool.pruneUnused(this.currentGeneration, this.getInUseCandidateIds())
     this.options.storage.log('INFO', `已发现 ${candidates.length} 个候选地址，正在上报房间服务…`)
     this.statusHint = `已上报 ${candidates.length} 个候选地址`
     this.send({ type: 'candidates_update', generation, candidates })
@@ -139,11 +160,8 @@ export class DiagRoomClient {
       this.reusedPairsCount = message.reusedPairsCount
       this.statusHint = message.reusedPairsCount > 0
         ? `命中 30 秒内同设备名重进，已复用 ${message.reusedPairsCount} 条路径结果`
-        : '已就绪'
+        : '已就绪，等待其他成员接入'
       this.emitState('connected')
-      if (message.reusedPairsCount === 0) {
-        await this.refreshCandidates(message.currentGeneration)
-      }
       return
     }
     if (message.type === 'room_member_count') {
@@ -170,7 +188,7 @@ export class DiagRoomClient {
     }
     if (message.type === 'probe_cancel') {
       const active = this.runningProbes.get(message.pathKey)
-      if (active) {
+      if (active && active.sessionId === message.sessionId) {
         active.controller.abort()
         this.runningProbes.delete(message.pathKey)
         this.emitState('connected')
@@ -181,11 +199,6 @@ export class DiagRoomClient {
       this.options.storage.log('INFO', `房间已关闭: ${message.reason}`)
       this.options.onRoomClosed(message.reason)
       return
-    }
-    if (message.type === 'error') {
-      this.statusHint = message.message
-      this.options.storage.log('ERROR', `${message.code}: ${message.message}`)
-      this.emitState('connected')
     }
   }
 
@@ -213,7 +226,7 @@ export class DiagRoomClient {
       totalCount: assign.config.packetCount,
     }
     this.totalPathsInBatch = Math.max(this.totalPathsInBatch, this.completedPathsInBatch + this.runningProbes.size + 1)
-    this.runningProbes.set(assign.pathKey, { controller, progress })
+    this.runningProbes.set(assign.pathKey, { sessionId: assign.sessionId, localCandidateId: assign.localCandidateId, controller, progress })
     this.emitState('connected')
 
     const result = await runUdpPathProbe({
@@ -228,7 +241,7 @@ export class DiagRoomClient {
       signal: controller.signal,
       onProgress: (update) => {
         const entry = this.runningProbes.get(assign.pathKey)
-        if (!entry) return
+        if (!entry || entry.controller !== controller) return
         entry.progress = update
         if (update.sentCount === 0 || update.sentCount % 60 === 0) {
           this.send({
@@ -245,7 +258,10 @@ export class DiagRoomClient {
       },
     })
 
-    this.runningProbes.delete(assign.pathKey)
+    if (this.runningProbes.get(assign.pathKey)?.controller === controller) {
+      this.runningProbes.delete(assign.pathKey)
+    }
+    this.pool.pruneUnused(this.currentGeneration, this.getInUseCandidateIds())
     if (this.closing || result.outcome === 'cancelled') return
     this.completedPathsInBatch += 1
 
@@ -288,6 +304,7 @@ export class DiagRoomClient {
   async close(reason: DisconnectReason, options: { notifyServer?: boolean } = {}): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.clearHeartbeat()
     const notifyServer = options.notifyServer ?? true
     for (const active of this.runningProbes.values()) {
       active.controller.abort()

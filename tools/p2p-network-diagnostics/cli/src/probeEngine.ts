@@ -81,8 +81,8 @@ export class CandidateSocketPool {
     generation: number,
     stunServers: readonly { host: string; port: number }[] = STUN_SERVERS,
     onLog?: (level: 'INFO' | 'WARN', message: string) => void,
+    inUseCandidateIds: ReadonlySet<string> = new Set(),
   ): Promise<Candidate[]> {
-    this.closeAll()
     const locals = enumerateLocalAddresses()
     const candidates: Candidate[] = []
     const seenEndpoint = new Set<string>()
@@ -99,7 +99,7 @@ export class CandidateSocketPool {
         continue
       }
       const addr = socket.address()
-      const candidateId = `${memberId}_l${i}`
+      const candidateId = `${memberId}_g${generation}_l${i}`
       const candidate: Candidate = {
         candidateId,
         memberId,
@@ -132,7 +132,7 @@ export class CandidateSocketPool {
         if (mapping) {
           const endpointKey = `${mapping.family}:${mapping.ip}:${mapping.port}`
           if (!seenEndpoint.has(endpointKey)) {
-            const candidateId = `${memberId}_stun4`
+            const candidateId = `${memberId}_g${generation}_stun4`
             const stunCandidate: Candidate = {
               candidateId,
               memberId,
@@ -162,7 +162,21 @@ export class CandidateSocketPool {
       }
     }
 
+    this.pruneUnused(generation, inUseCandidateIds)
     return candidates
+  }
+
+  pruneUnused(keepGeneration: number, inUseCandidateIds: ReadonlySet<string>): void {
+    for (const [candidateId, handle] of this.handles.entries()) {
+      if (handle.candidate.generation < keepGeneration && !inUseCandidateIds.has(candidateId)) {
+        try {
+          handle.socket.close()
+        } catch {
+          // Ignore already-closed sockets.
+        }
+        this.handles.delete(candidateId)
+      }
+    }
   }
 
   closeAll(): void {

@@ -143,6 +143,7 @@ export default function App() {
                   onSelectMember={setSelectedMemberId}
                 />
                 <PairList
+                  selfMemberId={selfMemberId}
                   selectedMember={selectedMember}
                   members={members}
                   pairs={room.snapshot?.pairs ?? []}

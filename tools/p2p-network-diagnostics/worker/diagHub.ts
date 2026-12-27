@@ -8,7 +8,8 @@ import {
   JOIN_ROOM_RATE_LIMIT,
   MAX_WS_MESSAGE_BYTES,
   REJOIN_GRACE_MS,
-  ROOM_IDLE_TTL_MS,
+  ROOM_EMPTY_TTL_MS,
+  ROOM_MAX_TTL_MS,
   WS_WEB_SUBPROTOCOL,
 } from '../shared/constants.ts'
 import { buildCliCommand, isValidRoomId, normalizeDisplayName, parseCliMessage } from '../shared/protocol.ts'
@@ -39,6 +40,8 @@ export interface DiagHubOptions {
   maxRooms?: number
   maxMembers?: number
   maxConcurrencyPerDevice?: number
+  roomMaxTtlMs?: number
+  roomEmptyTtlMs?: number
   roomIdleTtlMs?: number
   rejoinGraceMs?: number
   createPair?: () => [HubWebSocketLike, HubWebSocketLike]
@@ -59,9 +62,14 @@ export class P2pDiagHub {
       maxRooms: options.maxRooms ?? DEFAULT_MAX_ROOMS,
       maxMembers: options.maxMembers ?? DEFAULT_MAX_MEMBERS,
       maxConcurrency: options.maxConcurrencyPerDevice ?? DEFAULT_MAX_CONCURRENCY_PER_DEVICE,
-      idleTtlMs: options.roomIdleTtlMs ?? ROOM_IDLE_TTL_MS,
+      maxTtlMs: options.roomMaxTtlMs ?? ROOM_MAX_TTL_MS,
+      emptyTtlMs: options.roomEmptyTtlMs ?? options.roomIdleTtlMs ?? ROOM_EMPTY_TTL_MS,
       rejoinGraceMs: options.rejoinGraceMs ?? REJOIN_GRACE_MS,
     })
+    const PairCtor = (globalThis as { WebSocketRequestResponsePair?: new (req: string, res: string) => unknown }).WebSocketRequestResponsePair
+    if (typeof PairCtor === 'function' && ctx.setWebSocketAutoResponse) {
+      ctx.setWebSocketAutoResponse(new PairCtor('ping', 'pong'))
+    }
     this.createPair = options.createPair ?? createWebSocketPair
     this.hashIp = createIpHasher(options.ipHashSaltHex)
     this.createUpgradeResponse = options.createUpgradeResponse
@@ -143,7 +151,7 @@ export class P2pDiagHub {
         now,
         now,
         now,
-        now + this.rt.idleTtlMs,
+        now + this.rt.maxTtlMs,
       )
       this.rt.sql.exec(
         "INSERT INTO members (room_id, member_id, display_name, display_name_norm, avatar_color_index, status, web_token_hash, cli_token_hash, joined_at) VALUES (?, ?, ?, ?, 0, 'active', ?, ?, ?)",
@@ -168,7 +176,7 @@ export class P2pDiagHub {
       webToken,
       cliCommand: buildCliCommand(origin, roomId, cliToken),
       maxMembers: this.rt.maxMembers,
-      expiresAt: now + this.rt.idleTtlMs,
+      expiresAt: now + this.rt.maxTtlMs,
     }, 201)
   }
 
@@ -231,7 +239,7 @@ export class P2pDiagHub {
       webToken,
       cliCommand: buildCliCommand(origin, roomId, cliToken),
       maxMembers: room.max_members,
-      expiresAt: now + this.rt.idleTtlMs,
+      expiresAt: room.created_at + this.rt.maxTtlMs,
     }, 201)
   }
 
@@ -242,6 +250,7 @@ export class P2pDiagHub {
     if (!member) return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
 
     const now = this.rt.now()
+    this.rt.clearPendingPairsForMember(roomId, member.member_id)
     this.rt.cancelActivePathsForMember(roomId, member.member_id, 'member-left')
     this.rt.closeMemberSockets(roomId, member.member_id, 'member-left')
     this.rt.sql.exec(
@@ -280,7 +289,10 @@ export class P2pDiagHub {
     if (!member) return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
     const body = await request.json().catch(() => ({})) as { targetMemberId?: unknown }
     const targetMemberId = typeof body.targetMemberId === 'string' ? body.targetMemberId : undefined
-    triggerRetest(this.rt, roomId, member.member_id, targetMemberId)
+    const result = triggerRetest(this.rt, roomId, member.member_id, targetMemberId)
+    if (!result.ok) {
+      return jsonResponse({ error: result.error, message: result.message }, result.status)
+    }
     await this.rt.scheduleNextAlarm()
     return jsonResponse({ ok: true })
   }
@@ -355,6 +367,10 @@ export class P2pDiagHub {
 
   async webSocketMessage(ws: HubWebSocketLike, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== 'string' || message.length > MAX_WS_MESSAGE_BYTES) return
+    if (message === 'ping') {
+      ws.send('pong')
+      return
+    }
     const attachment = ws.deserializeAttachment?.() as SocketAttachment | undefined
     if (!attachment || attachment.role !== 'cli') return
     const parsed = parseCliMessage(message, attachment.memberId)
@@ -371,6 +387,10 @@ export class P2pDiagHub {
       markCliOffline(this.rt, attachment.roomId, attachment.memberId, 'cli-disconnected')
       await this.rt.scheduleNextAlarm()
     }
+  }
+
+  async webSocketError(ws: HubWebSocketLike): Promise<void> {
+    await this.webSocketClose(ws)
   }
 
   async alarm(): Promise<void> {

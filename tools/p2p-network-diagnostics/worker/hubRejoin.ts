@@ -52,14 +52,13 @@ export function tryReuseWithinGrace(
     const suffix = oldCand.candidate_id.startsWith(prefix)
       ? oldCand.candidate_id.slice(prefix.length)
       : randomHex(4)
-    const newCandId = `${member.member_id}_${suffix || randomHex(4)}`
+    const newCandId = `${member.member_id}_reused_${suffix || randomHex(4)}`
     candRemap.set(oldCand.candidate_id, newCandId)
     rt.sql.exec(
-      'INSERT OR REPLACE INTO candidates (room_id, candidate_id, member_id, generation, ip, port, family, kind, network_label, interface_name, source_ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO candidates (room_id, candidate_id, member_id, generation, ip, port, family, kind, network_label, interface_name, source_ip, created_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)',
       room.room_id,
       newCandId,
       member.member_id,
-      oldCand.generation,
       oldCand.ip,
       oldCand.port,
       oldCand.family,
@@ -73,6 +72,7 @@ export function tryReuseWithinGrace(
       ...rowToCandidate(oldCand),
       candidateId: newCandId,
       memberId: member.member_id,
+      generation: 0,
     })
   }
 

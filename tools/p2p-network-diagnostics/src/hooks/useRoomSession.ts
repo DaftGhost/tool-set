@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { API_PREFIX, WS_AUTH_PROTOCOL_PREFIX, WS_WEB_SUBPROTOCOL } from '../../shared/constants.ts'
+import { API_PREFIX, WS_AUTH_PROTOCOL_PREFIX, WS_HEARTBEAT_INTERVAL_MS, WS_WEB_SUBPROTOCOL } from '../../shared/constants.ts'
 import type { RoomSnapshot, ServerToWebMessage } from '../../shared/protocol.ts'
 import { loadOrGenerateNickname, saveCustomNickname } from '../utils/deviceName.ts'
 
@@ -113,6 +113,13 @@ export function useRoomSession(): UseRoomSessionResult {
     let closedByServer = false
     let retryCount = 0
     let reconnectTimer: number | null = null
+    let heartbeatTimer: number | null = null
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer)
+        heartbeatTimer = null
+      }
+    }
 
     const connect = () => {
       if (disposed || closedByServer) return
@@ -126,14 +133,19 @@ export function useRoomSession(): UseRoomSessionResult {
       socket.addEventListener('open', () => {
         retryCount = 0
         setConnectionState('connected')
+        clearHeartbeat()
+        heartbeatTimer = window.setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) socket.send('ping')
+        }, WS_HEARTBEAT_INTERVAL_MS)
       })
       socket.addEventListener('message', (event) => {
-        if (typeof event.data !== 'string') return
+        if (typeof event.data !== 'string' || event.data === 'pong') return
         try {
           const msg = JSON.parse(event.data) as ServerToWebMessage
           if (msg.type === 'room_closed') {
             closedByServer = true
-            setClosedReason(msg.reason === 'idle-timeout' ? '房间已过期。' : '房间已关闭。')
+            clearHeartbeat()
+            setClosedReason(msg.reason === 'idle-timeout' || msg.reason === 'expired' ? '房间已过期。' : '房间已关闭。')
             setConnectionState('closed')
             return
           }
@@ -146,6 +158,7 @@ export function useRoomSession(): UseRoomSessionResult {
         }
       })
       socket.addEventListener('close', () => {
+        clearHeartbeat()
         if (disposed || closedByServer) return
         setConnectionState('idle')
         if (retryCount < 5) {
@@ -159,6 +172,7 @@ export function useRoomSession(): UseRoomSessionResult {
     connect()
     return () => {
       disposed = true
+      clearHeartbeat()
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer)
       wsRef.current?.close(1000, 'effect-cleanup')
       wsRef.current = null

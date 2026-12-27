@@ -5,7 +5,8 @@ interface PairDetailPanelProps {
   memberA: MemberSnapshot
   memberB: MemberSnapshot
   paths: readonly ProbePathSnapshot[]
-  onRetestPair: () => void
+  onRetestPair?: () => void
+  retestDisabled?: boolean
 }
 
 function candidateKindLabel(kind: Candidate['kind']): string {
@@ -61,20 +62,23 @@ function DirectionCell({ label, metrics }: { label: string; metrics: DirectionMe
   )
 }
 
-export function PairDetailPanel({ memberA, memberB, paths, onRetestPair }: PairDetailPanelProps) {
+export function PairDetailPanel({ memberA, memberB, paths, onRetestPair, retestDisabled = false }: PairDetailPanelProps) {
   return (
     <div className="min-w-0 border-t border-line-soft bg-surface-alt px-4 py-3 max-phone:px-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-label font-semibold text-muted">
           候选路径（{paths.length}）
         </span>
-        <button
-          type="button"
-          className="rounded-control border border-line bg-surface px-2.5 py-1 text-label font-semibold text-ink transition-colors hover:border-primary"
-          onClick={onRetestPair}
-        >
-          重测此配对
-        </button>
+        {onRetestPair && (
+          <button
+            type="button"
+            disabled={retestDisabled}
+            className="rounded-control border border-line bg-surface px-2.5 py-1 text-label font-semibold text-ink transition-colors hover:border-primary"
+            onClick={onRetestPair}
+          >
+            重测此配对
+          </button>
+        )}
       </div>
 
       {paths.length === 0 ? (

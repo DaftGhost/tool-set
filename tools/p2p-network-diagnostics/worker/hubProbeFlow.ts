@@ -1,10 +1,95 @@
-import { normalizePairKey } from '../shared/protocol.ts'
+import { normalizePairKey, orderedMembers } from '../shared/protocol.ts'
 import type { Candidate, CliToServerMessage } from '../shared/protocol.ts'
 import { randomHex } from './hubHelpers.ts'
 import { mergeEndpointReport, rowToCandidate } from './hubQueries.ts'
-import type { CandidateRow, MemberRow, ProbePathRow, RoomRow } from './hubQueries.ts'
+import type { CandidateRow, PendingPairRow, ProbePathRow, RoomRow } from './hubQueries.ts'
 import type { DiagHubRuntime } from './hubRuntime.ts'
 import { buildCompatiblePaths } from './scheduler.ts'
+
+export type RetestResult =
+  | { ok: true }
+  | { ok: false; status: number; error: string; message: string }
+
+export function nextRoomGeneration(rt: DiagHubRuntime, roomId: string): number {
+  const pathGen = Number(
+    rt.sql.exec<{ g: number | null }>('SELECT MAX(generation) AS g FROM probe_paths WHERE room_id = ?', roomId).toArray()[0]?.g ?? 0,
+  )
+  const candGen = Number(
+    rt.sql.exec<{ g: number | null }>('SELECT MAX(generation) AS g FROM candidates WHERE room_id = ?', roomId).toArray()[0]?.g ?? 0,
+  )
+  const pendingGen = Number(
+    rt.sql.exec<{ g: number | null }>('SELECT MAX(required_generation) AS g FROM pending_pairs WHERE room_id = ?', roomId).toArray()[0]?.g ?? 0,
+  )
+  return Math.max(1, pathGen + 1, candGen + 1, pendingGen + 1)
+}
+
+function loadActiveCandidatesForMember(
+  rt: DiagHubRuntime,
+  roomId: string,
+  memberId: string,
+  minGeneration = 1,
+): Candidate[] {
+  const maxRow = rt.sql.exec<{ max_gen: number | null }>(
+    'SELECT MAX(generation) AS max_gen FROM candidates WHERE room_id = ? AND member_id = ? AND generation >= ?',
+    roomId,
+    memberId,
+    minGeneration,
+  ).toArray()[0]
+  if (maxRow?.max_gen === null || maxRow?.max_gen === undefined) return []
+  return rt.sql.exec<CandidateRow>(
+    'SELECT * FROM candidates WHERE room_id = ? AND member_id = ? AND generation = ?',
+    roomId,
+    memberId,
+    Number(maxRow.max_gen),
+  ).toArray().map(rowToCandidate)
+}
+
+export function schedulePendingPairsAndRefresh(
+  rt: DiagHubRuntime,
+  roomId: string,
+  pairs: ReadonlyArray<readonly [string, string]>,
+  reason: 'member-joined' | 'manual-retest',
+  extraRefreshMembers: readonly string[] = [],
+): number {
+  const gen = nextRoomGeneration(rt, roomId)
+  const now = rt.now()
+  const peersByMember = new Map<string, Set<string>>()
+
+  for (const [idA, idB] of pairs) {
+    if (idA === idB) continue
+    const [memberA, memberB] = orderedMembers(idA, idB)
+    const pairKey = normalizePairKey(memberA, memberB)
+    rt.sql.exec(
+      'INSERT OR REPLACE INTO pending_pairs (room_id, pair_key, member_a, member_b, required_generation, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      roomId,
+      pairKey,
+      memberA,
+      memberB,
+      gen,
+      now,
+    )
+    if (!peersByMember.has(memberA)) peersByMember.set(memberA, new Set())
+    if (!peersByMember.has(memberB)) peersByMember.set(memberB, new Set())
+    peersByMember.get(memberA)!.add(memberB)
+    peersByMember.get(memberB)!.add(memberA)
+  }
+
+  for (const id of extraRefreshMembers) {
+    if (!peersByMember.has(id)) peersByMember.set(id, new Set())
+  }
+
+  for (const [memberId, peerSet] of peersByMember.entries()) {
+    const member = rt.getActiveMember(roomId, memberId)
+    if (!member || member.cli_connected !== 1) continue
+    rt.sendToCli(roomId, memberId, {
+      type: 'refresh_candidates',
+      generation: gen,
+      reason,
+      targetMemberIds: [...peerSet],
+    })
+  }
+  return gen
+}
 
 export function applyCandidatesUpdate(
   rt: DiagHubRuntime,
@@ -23,14 +108,13 @@ export function applyCandidatesUpdate(
     referenced.add(ref.candidate_a_id)
     referenced.add(ref.candidate_b_id)
   }
-  // Only delete orphan candidate rows not referenced by reused or un-retested paths.
-  const existingCands = rt.sql.exec<{ candidate_id: string }>(
-    'SELECT candidate_id FROM candidates WHERE room_id = ? AND member_id = ?',
+  const existingCands = rt.sql.exec<{ candidate_id: string; generation: number }>(
+    'SELECT candidate_id, generation FROM candidates WHERE room_id = ? AND member_id = ?',
     room.room_id,
     memberId,
   ).toArray()
   for (const row of existingCands) {
-    if (!referenced.has(row.candidate_id)) {
+    if (!referenced.has(row.candidate_id) && row.generation < generation) {
       rt.sql.exec('DELETE FROM candidates WHERE room_id = ? AND candidate_id = ?', room.room_id, row.candidate_id)
     }
   }
@@ -52,33 +136,30 @@ export function applyCandidatesUpdate(
     )
   }
 
-  const otherMembers = rt.sql.exec<MemberRow>(
-    "SELECT * FROM members WHERE room_id = ? AND status = 'active' AND cli_connected = 1 AND member_id != ?",
+  const pendingRows = rt.sql.exec<PendingPairRow>(
+    'SELECT * FROM pending_pairs WHERE room_id = ? AND (member_a = ? OR member_b = ?)',
     room.room_id,
     memberId,
+    memberId,
   ).toArray()
-  const reusedSet = rt.loadReusedPeers(room.room_id, memberId)
+  if (pendingRows.length === 0) return
+
   const candidateMap = rt.loadCandidateMap(room.room_id)
+  for (const pending of pendingRows) {
+    const peerId = pending.member_a === memberId ? pending.member_b : pending.member_a
+    const peer = rt.getActiveMember(room.room_id, peerId)
+    if (!peer || peer.cli_connected !== 1) {
+      rt.sql.exec('DELETE FROM pending_pairs WHERE room_id = ? AND pair_key = ?', room.room_id, pending.pair_key)
+      continue
+    }
+    const myCands = loadActiveCandidatesForMember(rt, room.room_id, memberId, pending.required_generation)
+    const peerCands = loadActiveCandidatesForMember(rt, room.room_id, peerId, pending.required_generation)
+    if (myCands.length === 0 || peerCands.length === 0) continue
 
-  for (const peer of otherMembers) {
-    if (reusedSet.has(peer.member_id)) continue
-    const peerCands = rt.sql.exec<CandidateRow>(
-      'SELECT * FROM candidates WHERE room_id = ? AND member_id = ?',
-      room.room_id,
-      peer.member_id,
-    ).toArray().map(rowToCandidate)
-    if (peerCands.length === 0) continue
-
-    const planned = buildCompatiblePaths(memberId, candidates, peer.member_id, peerCands)
+    rt.sql.exec('DELETE FROM pending_pairs WHERE room_id = ? AND pair_key = ?', room.room_id, pending.pair_key)
+    const pathGen = Math.max(generation, pending.required_generation)
+    const planned = buildCompatiblePaths(memberId, myCands, peerId, peerCands)
     for (const item of planned) {
-      const existing = rt.sql.exec<ProbePathRow>(
-        'SELECT * FROM probe_paths WHERE room_id = ? AND path_key = ?',
-        room.room_id,
-        item.pathKey,
-      ).toArray()[0]
-      if (existing && (existing.state === 'queued' || existing.state === 'running' || existing.generation >= generation)) {
-        continue
-      }
       rt.sql.exec(
         "INSERT OR REPLACE INTO probe_paths (room_id, path_key, pair_key, member_a, member_b, candidate_a_id, candidate_b_id, generation, session_id, state, phase, queued_at, started_at, finished_at, a_to_b_report_json, b_to_a_report_json, error_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, NULL, NULL, NULL, NULL, NULL)",
         room.room_id,
@@ -88,7 +169,7 @@ export function applyCandidatesUpdate(
         item.memberB,
         item.candidateAId,
         item.candidateBId,
-        generation,
+        pathGen,
         randomHex(8),
         now,
       )
@@ -158,35 +239,70 @@ export function triggerRetest(
   roomId: string,
   initiatorId: string,
   targetMemberId?: string,
-): void {
+): RetestResult {
   const room = rt.getRoom(roomId)
-  if (!room) return
-  const activeMembers = rt.sql.exec<MemberRow>(
-    "SELECT * FROM members WHERE room_id = ? AND status = 'active'",
-    roomId,
-  ).toArray()
-  const targetIds = targetMemberId
-    ? activeMembers.filter((m) => m.member_id === targetMemberId || m.member_id === initiatorId).map((m) => m.member_id)
-    : activeMembers.map((m) => m.member_id)
+  if (!room) return { ok: false, status: 404, error: 'ROOM_NOT_FOUND', message: '房间不存在。' }
+  const initiator = rt.getActiveMember(roomId, initiatorId)
+  if (!initiator) return { ok: false, status: 404, error: 'MEMBER_NOT_FOUND', message: '成员不存在。' }
 
-  for (const id of targetIds) {
-    rt.saveReusedPeers(roomId, id, new Set<string>())
+  if (!targetMemberId) {
+    if (initiator.cli_connected !== 1) {
+      return { ok: false, status: 409, error: 'CLI_OFFLINE', message: '当前探测端未连接，无法重新探测。' }
+    }
+    rt.saveReusedPeers(roomId, initiatorId, new Set<string>())
+    const existingPaths = rt.sql.exec<ProbePathRow>(
+      'SELECT * FROM probe_paths WHERE room_id = ? AND (member_a = ? OR member_b = ?)',
+      roomId,
+      initiatorId,
+      initiatorId,
+    ).toArray()
+    for (const row of existingPaths) {
+      if (row.state === 'running') {
+        rt.sendToCli(roomId, row.member_a, { type: 'probe_cancel', pathKey: row.path_key, sessionId: row.session_id, reason: 'manual-retest' })
+        rt.sendToCli(roomId, row.member_b, { type: 'probe_cancel', pathKey: row.path_key, sessionId: row.session_id, reason: 'manual-retest' })
+      }
+      rt.sql.exec('DELETE FROM probe_paths WHERE room_id = ? AND path_key = ?', roomId, row.path_key)
+    }
+    const clearedPairs = new Set(existingPaths.map((row) => row.pair_key))
+    for (const pairKey of clearedPairs) {
+      rt.broadcastWeb(roomId, { type: 'pair_reset', pairKey, paths: [] })
+    }
+    const otherOnlinePeerIds = rt.sql.exec<{ member_id: string }>(
+      "SELECT member_id FROM members WHERE room_id = ? AND status = 'active' AND cli_connected = 1 AND member_id != ?",
+      roomId,
+      initiatorId,
+    ).toArray().map((row) => row.member_id)
+    schedulePendingPairsAndRefresh(
+      rt,
+      roomId,
+      otherOnlinePeerIds.map((peerId) => [initiatorId, peerId] as const),
+      'manual-retest',
+      [initiatorId],
+    )
+    rt.touchRoom(roomId)
+    return { ok: true }
   }
 
-  const existingPaths = targetMemberId
-    ? rt.sql.exec<ProbePathRow>(
-      'SELECT * FROM probe_paths WHERE room_id = ? AND pair_key = ?',
-      roomId,
-      normalizePairKey(initiatorId, targetMemberId),
-    ).toArray()
-    : rt.sql.exec<ProbePathRow>('SELECT * FROM probe_paths WHERE room_id = ?', roomId).toArray()
+  if (targetMemberId === initiatorId) {
+    return { ok: false, status: 400, error: 'INVALID_TARGET', message: '不能重测自己。' }
+  }
+  const target = rt.getActiveMember(roomId, targetMemberId)
+  if (!target) return { ok: false, status: 404, error: 'MEMBER_NOT_FOUND', message: '对端成员不存在。' }
+  if (initiator.cli_connected !== 1 || target.cli_connected !== 1) {
+    return { ok: false, status: 409, error: 'CLI_OFFLINE', message: '双方探测端均在线时才能重测此配对。' }
+  }
 
-  const maxGen = existingPaths.reduce((acc, row) => Math.max(acc, row.generation), 0)
-  const maxCandGen = Number(
-    rt.sql.exec<{ g: number | null }>('SELECT MAX(generation) AS g FROM candidates WHERE room_id = ?', roomId).toArray()[0]?.g ?? 0,
-  )
-  const nextGen = Math.max(1, maxGen + 1, maxCandGen + 1)
+  const myReused = rt.loadReusedPeers(roomId, initiatorId)
+  if (myReused.delete(targetMemberId)) rt.saveReusedPeers(roomId, initiatorId, myReused)
+  const peerReused = rt.loadReusedPeers(roomId, targetMemberId)
+  if (peerReused.delete(initiatorId)) rt.saveReusedPeers(roomId, targetMemberId, peerReused)
 
+  const pairKey = normalizePairKey(initiatorId, targetMemberId)
+  const existingPaths = rt.sql.exec<ProbePathRow>(
+    'SELECT * FROM probe_paths WHERE room_id = ? AND pair_key = ?',
+    roomId,
+    pairKey,
+  ).toArray()
   for (const row of existingPaths) {
     if (row.state === 'running') {
       rt.sendToCli(roomId, row.member_a, { type: 'probe_cancel', pathKey: row.path_key, sessionId: row.session_id, reason: 'manual-retest' })
@@ -194,23 +310,10 @@ export function triggerRetest(
     }
     rt.sql.exec('DELETE FROM probe_paths WHERE room_id = ? AND path_key = ?', roomId, row.path_key)
   }
-
-  const clearedPairs = new Set(existingPaths.map((row) => row.pair_key))
-  for (const pairKey of clearedPairs) {
-    rt.broadcastWeb(roomId, { type: 'pair_reset', pairKey, paths: [] })
-  }
-
-  for (const member of activeMembers) {
-    if (member.cli_connected === 1 && targetIds.includes(member.member_id)) {
-      rt.sendToCli(roomId, member.member_id, {
-        type: 'refresh_candidates',
-        generation: nextGen,
-        reason: 'manual-retest',
-        targetMemberIds: targetIds.filter((id) => id !== member.member_id),
-      })
-    }
-  }
+  rt.broadcastWeb(roomId, { type: 'pair_reset', pairKey, paths: [] })
+  schedulePendingPairsAndRefresh(rt, roomId, [[initiatorId, targetMemberId]], 'manual-retest')
   rt.touchRoom(roomId)
+  return { ok: true }
 }
 
 export function markCliOffline(rt: DiagHubRuntime, roomId: string, memberId: string, reason: string): void {
@@ -223,6 +326,7 @@ export function markCliOffline(rt: DiagHubRuntime, roomId: string, memberId: str
     roomId,
     memberId,
   )
+  rt.clearPendingPairsForMember(roomId, memberId)
   rt.cancelActivePathsForMember(roomId, memberId, reason)
   rt.broadcastWeb(roomId, {
     type: 'member_cli_status',

@@ -1,17 +1,21 @@
 import { STUN_SERVERS } from '../shared/constants.ts'
 import { normalizeDeviceName } from '../shared/protocol.ts'
 import type { CliToServerMessage } from '../shared/protocol.ts'
-import { applyCandidatesUpdate, applyPathResult, markCliOffline, triggerRetest } from './hubProbeFlow.ts'
+import { applyCandidatesUpdate, applyPathResult, markCliOffline, schedulePendingPairsAndRefresh, triggerRetest } from './hubProbeFlow.ts'
 import type { MemberRow } from './hubQueries.ts'
 import { tryReuseWithinGrace } from './hubRejoin.ts'
 import type { DiagHubRuntime } from './hubRuntime.ts'
 
 export function currentRoomGeneration(rt: DiagHubRuntime, roomId: string): number {
-  const row = rt.sql.exec<{ g: number | null }>(
+  const candRow = rt.sql.exec<{ g: number | null }>(
     'SELECT MAX(generation) AS g FROM candidates WHERE room_id = ?',
     roomId,
   ).toArray()[0]
-  return Math.max(1, Number(row?.g ?? 0))
+  const pathRow = rt.sql.exec<{ g: number | null }>(
+    'SELECT MAX(generation) AS g FROM probe_paths WHERE room_id = ?',
+    roomId,
+  ).toArray()[0]
+  return Math.max(1, Number(candRow?.g ?? 0), Number(pathRow?.g ?? 0))
 }
 
 export function activeRoomMemberCount(rt: DiagHubRuntime, roomId: string): number {
@@ -67,19 +71,19 @@ export function dispatchCliMessage(
       memberCount: activeRoomMemberCount(rt, roomId),
     })
     const peers = rt.sql.exec<MemberRow>(
-      "SELECT * FROM members WHERE room_id = ? AND status = 'active' AND cli_connected = 1 AND member_id != ?",
+      "SELECT * FROM members WHERE room_id = ? AND status = 'active' AND cli_connected = 1 AND cli_version IS NOT NULL AND member_id != ?",
       roomId,
       memberId,
     ).toArray()
     const reusedSet = rt.loadReusedPeers(roomId, memberId)
     const uncachedPeers = peers.filter((peer) => !reusedSet.has(peer.member_id))
     if (uncachedPeers.length > 0) {
-      rt.sendToCli(roomId, memberId, {
-        type: 'refresh_candidates',
-        generation: gen,
-        reason: 'member-joined',
-        targetMemberIds: uncachedPeers.map((peer) => peer.member_id),
-      })
+      schedulePendingPairsAndRefresh(
+        rt,
+        roomId,
+        uncachedPeers.map((peer) => [memberId, peer.member_id] as const),
+        'member-joined',
+      )
     }
     return
   }

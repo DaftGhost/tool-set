@@ -13,6 +13,15 @@ import type {
 } from '../shared/protocol.ts'
 import type { SqlStorageLike } from './hubHelpers.ts'
 
+export interface PendingPairRow {
+  room_id: string
+  pair_key: string
+  member_a: string
+  member_b: string
+  required_generation: number
+  created_at: number
+}
+
 export interface RoomRow {
   room_id: string
   max_members: number
@@ -164,6 +173,17 @@ export function ensureDiagSchema(sql: SqlStorageLike): void {
     )
   `)
   sql.exec(`
+    CREATE TABLE IF NOT EXISTS pending_pairs (
+      room_id TEXT NOT NULL,
+      pair_key TEXT NOT NULL,
+      member_a TEXT NOT NULL,
+      member_b TEXT NOT NULL,
+      required_generation INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (room_id, pair_key)
+    )
+  `)
+  sql.exec(`
     CREATE TABLE IF NOT EXISTS rate_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ip_hash TEXT NOT NULL,
@@ -181,6 +201,7 @@ export function ensureDiagSchema(sql: SqlStorageLike): void {
   sql.exec('CREATE INDEX IF NOT EXISTS idx_probe_paths_pair ON probe_paths(room_id, pair_key)')
   sql.exec('CREATE INDEX IF NOT EXISTS idx_probe_paths_state ON probe_paths(room_id, state)')
   sql.exec('CREATE INDEX IF NOT EXISTS idx_candidates_member ON candidates(room_id, member_id)')
+  sql.exec('CREATE INDEX IF NOT EXISTS idx_pending_pairs_members ON pending_pairs(room_id, member_a, member_b)')
   // Forward-compatible migration for existing local Durable Object SQLite state.
   for (const alter of [
     "ALTER TABLE members ADD COLUMN display_name_norm TEXT NOT NULL DEFAULT ''",

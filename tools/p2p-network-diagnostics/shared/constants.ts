@@ -7,7 +7,10 @@ export const HUB_INSTANCE_NAME = 'global-diag-hub'
 export const DEFAULT_MAX_ROOMS = 5
 export const DEFAULT_MAX_MEMBERS = 8
 export const DEFAULT_MAX_CONCURRENCY_PER_DEVICE = 2
-export const ROOM_IDLE_TTL_MS = 5 * 60 * 1000
+export const ROOM_MAX_TTL_MS = 2 * 60 * 60 * 1000
+export const ROOM_EMPTY_TTL_MS = 5 * 60 * 1000
+export const ROOM_IDLE_TTL_MS = ROOM_EMPTY_TTL_MS
+export const WS_HEARTBEAT_INTERVAL_MS = 30_000
 export const REJOIN_GRACE_MS = 30 * 1000
 
 export const PROBE_PACKET_COUNT = 300

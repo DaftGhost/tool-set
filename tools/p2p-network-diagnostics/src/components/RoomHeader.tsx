@@ -147,6 +147,7 @@ export function RoomHeader({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={!selfCliConnected}
             className="min-h-control rounded-control border border-primary bg-primary px-3 text-label font-bold text-on-deep transition-colors hover:bg-primary-deep"
             onClick={onRetestAll}
           >

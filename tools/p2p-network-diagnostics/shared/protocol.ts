@@ -180,7 +180,6 @@ export type ServerToCliMessage =
   }
   | { type: 'probe_cancel'; pathKey: string; sessionId: string; reason: string }
   | { type: 'room_closed'; reason: RoomCloseReason }
-  | { type: 'error'; code: string; message: string }
 
 export type ServerToWebMessage =
   | { type: 'room_snapshot'; snapshot: RoomSnapshot }
@@ -191,7 +190,6 @@ export type ServerToWebMessage =
   | { type: 'path_updated'; pairKey: string; path: ProbePathSnapshot }
   | { type: 'pair_reset'; pairKey: string; paths: ProbePathSnapshot[] }
   | { type: 'room_closed'; reason: RoomCloseReason }
-  | { type: 'error'; code: string; message: string }
 
 export function normalizePairKey(memberIdA: string, memberIdB: string): string {
   return memberIdA < memberIdB ? `${memberIdA}|${memberIdB}` : `${memberIdB}|${memberIdA}`

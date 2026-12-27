@@ -82,6 +82,7 @@ describe('P2P network diagnostics Web UI', () => {
     const onRetestPair = vi.fn()
     render(
       <PairList
+        selfMemberId="m_a"
         selectedMember={memberA}
         members={[memberA, memberB]}
         pairs={[{ pairKey: 'm_a|m_b', memberA: 'm_a', memberB: 'm_b', paths: [reachablePath] }]}
@@ -97,6 +98,35 @@ describe('P2P network diagnostics Web UI', () => {
     expect(screen.getByText('Tailscale (tailscale0)')).toBeInTheDocument()
     expect(screen.getByText('RTT P50：18.2 ms')).toBeInTheDocument()
     expect(screen.getByText('RTT P50：24.5 ms')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重测此配对' })).toBeDisabled()
+  })
+
+  it('enables pair retest only when viewing self with both CLIs online', async () => {
+    const user = userEvent.setup()
+    const onlineB = { ...memberB, cliConnected: true }
+    const { rerender } = render(
+      <PairList
+        selfMemberId="m_a"
+        selectedMember={memberA}
+        members={[memberA, onlineB]}
+        pairs={[{ pairKey: 'm_a|m_b', memberA: 'm_a', memberB: 'm_b', paths: [reachablePath] }]}
+        onRetestPair={vi.fn()}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: /Bob/ }))
+    expect(screen.getByRole('button', { name: '重测此配对' })).toBeEnabled()
+
+    rerender(
+      <PairList
+        selfMemberId="m_a"
+        selectedMember={onlineB}
+        members={[memberA, onlineB]}
+        pairs={[{ pairKey: 'm_a|m_b', memberA: 'm_a', memberB: 'm_b', paths: [reachablePath] }]}
+        onRetestPair={vi.fn()}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: /Alice/ }))
+    expect(screen.queryByRole('button', { name: '重测此配对' })).not.toBeInTheDocument()
   })
 
   it('switches selected member in TopologyGraph and supports inline rename without N/8', async () => {

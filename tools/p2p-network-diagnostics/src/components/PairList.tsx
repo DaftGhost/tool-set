@@ -5,17 +5,19 @@ import type { MemberSnapshot, PairSnapshot } from '../../shared/protocol.ts'
 import { PairDetailPanel } from './PairDetailPanel.tsx'
 
 interface PairListProps {
+  selfMemberId: string
   selectedMember: MemberSnapshot
   members: readonly MemberSnapshot[]
   pairs: readonly PairSnapshot[]
   onRetestPair: (peerMemberId: string) => void
 }
 
-export function PairList({ selectedMember, members, pairs, onRetestPair }: PairListProps) {
+export function PairList({ selfMemberId, selectedMember, members, pairs, onRetestPair }: PairListProps) {
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
   const pairMap = new Map(pairs.map((pair) => [pair.pairKey, pair]))
   const memberMap = new Map(members.map((member) => [member.memberId, member]))
   const peers = members.filter((member) => member.memberId !== selectedMember.memberId)
+  const isViewingSelf = selectedMember.memberId === selfMemberId
 
   function togglePair(pairKey: string) {
     setExpandedKeys((prev) => {
@@ -73,7 +75,8 @@ export function PairList({ selectedMember, members, pairs, onRetestPair }: PairL
                       memberA={memberA}
                       memberB={memberB}
                       paths={paths}
-                      onRetestPair={() => onRetestPair(peer.memberId)}
+                      onRetestPair={isViewingSelf ? () => onRetestPair(peer.memberId) : undefined}
+                      retestDisabled={!selectedMember.cliConnected || !peer.cliConnected}
                     />
                   </div>
                 )}
