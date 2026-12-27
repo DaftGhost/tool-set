@@ -68,16 +68,20 @@ test('the persona API runs before assets and unrelated routes retain their asset
   assert.deepEqual(config.assets.run_worker_first, [
     '/tools/random-persona-generator/api/*',
     '/tools/p2p-transfer/api/*',
+    '/tools/p2p-network-diagnostics/api/*',
   ])
   assert.ok(config.env.local.d1_databases.some((binding) => binding.binding === 'PERSONAS_DB'))
   assert.deepEqual(config.durable_objects.bindings, [
     { name: 'P2P_SIGNALING', class_name: 'P2pSignalingHub' },
+    { name: 'P2P_DIAG_HUB', class_name: 'P2pDiagHub' },
   ])
   assert.deepEqual(config.env.local.durable_objects.bindings, [
     { name: 'P2P_SIGNALING', class_name: 'P2pSignalingHub' },
+    { name: 'P2P_DIAG_HUB', class_name: 'P2pDiagHub' },
   ])
   assert.deepEqual(config.migrations, [
     { tag: 'v1', new_sqlite_classes: ['P2pSignalingHub'] },
+    { tag: 'v2', new_sqlite_classes: ['P2pDiagHub'] },
   ])
   assert.equal(config.r2_buckets, undefined)
 
@@ -109,11 +113,16 @@ test('the deployed persona API reports an unconfigured database without calling 
 test('the p2p signaling API reports an unconfigured Durable Object without calling assets and matches local config', async (context) => {
   const config = JSON.parse(await readFile(new URL('wrangler.json', repositoryRoot), 'utf8'))
   const standalone = JSON.parse(await readFile(new URL('tools/p2p-transfer/wrangler.local.json', repositoryRoot), 'utf8'))
-  assert.deepEqual(config.env.local.durable_objects.bindings, standalone.durable_objects.bindings)
-  assert.deepEqual(config.migrations, standalone.migrations)
+  for (const binding of standalone.durable_objects.bindings) {
+    assert.ok(config.env.local.durable_objects.bindings.some((item) => item.name === binding.name && item.class_name === binding.class_name))
+  }
+  for (const migration of standalone.migrations) {
+    assert.ok(config.migrations.some((item) => item.tag === migration.tag && JSON.stringify(item.new_sqlite_classes) === JSON.stringify(migration.new_sqlite_classes)))
+  }
 
-  const { default: worker, P2pSignalingHub } = await import('../worker/index.ts')
+  const { default: worker, P2pSignalingHub, P2pDiagHub } = await import('../worker/index.ts')
   assert.equal(typeof P2pSignalingHub, 'function')
+  assert.equal(typeof P2pDiagHub, 'function')
 
   const errors = context.mock.method(console, 'error', () => {})
   const response = await worker.fetch(new Request('https://example.com/tools/p2p-transfer/api/rooms', { method: 'POST' }), {
@@ -125,6 +134,14 @@ test('the p2p signaling API reports an unconfigured Durable Object without calli
   const payload = await response.json()
   assert.equal(payload.error, 'SIGNALING_UNAVAILABLE')
   assert.equal(JSON.parse(errors.mock.calls[0].arguments[0]).reason, 'P2P_SIGNALING binding is not configured')
+
+  const diagResponse = await worker.fetch(new Request('https://example.com/tools/p2p-network-diagnostics/api/rooms', { method: 'POST' }), {
+    ...config.vars,
+    ASSETS: { fetch: async () => { throw new Error('Diagnostics requests must not fall through to assets') } },
+  })
+  assert.equal(diagResponse.status, 503)
+  assert.equal(diagResponse.headers.get('cache-control'), 'no-store')
+  assert.equal((await diagResponse.json()).error, 'DIAG_UNAVAILABLE')
 })
 
 test('local site previews use the same D1 identity and version as the tool development server', async () => {

@@ -1,0 +1,131 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest'
+import { cleanup, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { MemberSnapshot, ProbePathSnapshot, RoomSnapshot } from '../shared/protocol.ts'
+import { PairList } from './components/PairList.tsx'
+import { RoomHeader } from './components/RoomHeader.tsx'
+import { TopologyGraph } from './components/TopologyGraph.tsx'
+import { applyServerMessage } from './hooks/useRoomSession.ts'
+
+afterEach(cleanup)
+
+const memberA: MemberSnapshot = {
+  memberId: 'm_a',
+  displayName: 'Alice',
+  avatarColorIndex: 0,
+  deviceName: 'pc-a',
+  cliConnected: true,
+  cliVersion: '0.1.0',
+  lastCliSeenAt: 1000,
+  joinedAt: 1000,
+  isHost: true,
+}
+
+const memberB: MemberSnapshot = {
+  memberId: 'm_b',
+  displayName: 'Bob',
+  avatarColorIndex: 1,
+  deviceName: 'pc-b',
+  cliConnected: false,
+  cliVersion: '0.1.0',
+  lastCliSeenAt: 2000,
+  joinedAt: 1500,
+  isHost: false,
+}
+
+const reachablePath: ProbePathSnapshot = {
+  pathKey: 'm_a:c1|m_b:c1',
+  pairKey: 'm_a|m_b',
+  memberA: 'm_a',
+  memberB: 'm_b',
+  candidateAId: 'c1',
+  candidateBId: 'c1',
+  candidateA: { candidateId: 'c1', memberId: 'm_a', generation: 1, ip: '192.168.1.2', port: 40001, family: 4, kind: 'physical', networkLabel: 'eth0' },
+  candidateB: { candidateId: 'c1', memberId: 'm_b', generation: 1, ip: '100.64.0.9', port: 40002, family: 4, kind: 'virtual-lan', networkLabel: 'Tailscale (tailscale0)' },
+  generation: 1,
+  sessionId: '0123456789abcdef',
+  state: 'reachable',
+  phase: null,
+  startedAt: 1000,
+  finishedAt: 7000,
+  aToB: { rttP50Ms: 18.2, sentCount: 300, receivedCount: 298, lossRate: 0.0067, jitterAvgMs: 1.1, jitterP95Ms: 2.3, jitterPeakMs: 5.4, jitterSampleCount: 296 },
+  bToA: { rttP50Ms: 24.5, sentCount: 300, receivedCount: 300, lossRate: 0, jitterAvgMs: 0.9, jitterP95Ms: 1.8, jitterPeakMs: 3.1, jitterSampleCount: 299 },
+  errorReason: null,
+}
+
+describe('P2P network diagnostics Web UI', () => {
+  it('keeps member data when CLI goes offline and removes it immediately when member leaves', () => {
+    const initial: RoomSnapshot = {
+      roomMeta: { roomId: 'r_test', maxMembers: 8, maxConcurrencyPerDevice: 2, hostMemberId: 'm_a', createdAt: 1, updatedAt: 1, lastActiveAt: 1, expiresAt: 300_001 },
+      selfMemberId: 'm_a',
+      members: [memberA, { ...memberB, cliConnected: true }],
+      pairs: [{ pairKey: 'm_a|m_b', memberA: 'm_a', memberB: 'm_b', paths: [reachablePath] }],
+    }
+    const afterCliOffline = applyServerMessage(initial, {
+      type: 'member_cli_status',
+      memberId: 'm_b',
+      cliConnected: false,
+      lastCliSeenAt: 9999,
+      deviceName: 'pc-b',
+    })
+    expect(afterCliOffline?.members).toHaveLength(2)
+    expect(afterCliOffline?.pairs).toHaveLength(1)
+
+    const afterLeave = applyServerMessage(afterCliOffline, { type: 'member_left', memberId: 'm_b' })
+    expect(afterLeave?.members).toHaveLength(1)
+    expect(afterLeave?.pairs).toHaveLength(0)
+  })
+
+  it('shows latency range when collapsed and reveals symmetric directional metrics on expand', async () => {
+    const user = userEvent.setup()
+    const onRetestPair = vi.fn()
+    render(
+      <PairList
+        selectedMember={memberA}
+        members={[memberA, memberB]}
+        pairs={[{ pairKey: 'm_a|m_b', memberA: 'm_a', memberB: 'm_b', paths: [reachablePath] }]}
+        onRetestPair={onRetestPair}
+      />,
+    )
+    expect(screen.getByText('18.2 – 24.5 ms')).toBeInTheDocument()
+    expect(screen.queryByText(/抖动：/)).not.toBeInTheDocument()
+    expect(screen.queryByText('192.168.1.2:40001')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /Bob/ }))
+    expect(screen.getByText('192.168.1.2:40001')).toBeInTheDocument()
+    expect(screen.getByText('Tailscale (tailscale0)')).toBeInTheDocument()
+    expect(screen.getByText('RTT P50：18.2 ms')).toBeInTheDocument()
+    expect(screen.getByText('RTT P50：24.5 ms')).toBeInTheDocument()
+  })
+
+  it('switches selected member in TopologyGraph and renders current count without N/8', async () => {
+    const user = userEvent.setup()
+    const onSelect = vi.fn()
+    render(
+      <>
+        <RoomHeader
+          session={{ roomId: 'r_abc', memberId: 'm_a', displayName: 'Alice', webToken: 'w', cliCommand: 'npx test', maxMembers: 8, expiresAt: 1 }}
+          memberCount={2}
+          isHost={true}
+          selfCliConnected={true}
+          onRetestAll={vi.fn()}
+          onLeave={vi.fn()}
+          onCloseRoom={vi.fn()}
+        />
+        <TopologyGraph
+          members={[memberA, memberB]}
+          pairs={[]}
+          selfMemberId="m_a"
+          selectedMemberId="m_a"
+          onSelectMember={onSelect}
+        />
+      </>,
+    )
+    expect(screen.getByText('当前成员：2 人')).toBeInTheDocument()
+    expect(screen.queryByText('2/8')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Bob/ }))
+    expect(onSelect).toHaveBeenCalledWith('m_b')
+  })
+})

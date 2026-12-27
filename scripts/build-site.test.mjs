@@ -86,6 +86,41 @@ test('writes scoped security _headers when p2p-transfer is included in the build
   }
 })
 
+test('writes scoped security and immutable CLI cache _headers when p2p-network-diagnostics is included', async () => {
+  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'tool-set-build-site-'))
+  const toolsDir = path.join(fixtureRoot, 'tools')
+  const catalogDir = path.join(fixtureRoot, 'catalog')
+  const outputDir = path.join(fixtureRoot, 'site')
+  const toolDir = path.join(toolsDir, 'p2p-network-diagnostics')
+
+  await mkdir(catalogDir, { recursive: true })
+  await mkdir(toolDir, { recursive: true })
+  await writeFile(path.join(catalogDir, 'index.html'), '<main>Catalog</main>')
+  await writeFile(path.join(toolDir, 'tool.json'), JSON.stringify({
+    schemaVersion: 1,
+    kind: 'browser',
+    category: '网络诊断',
+    actionLabel: '开始诊断',
+    name: 'P2P Diagnostics',
+    summary: 'P2P UDP network diagnostics tool.',
+    build: {
+      command: [process.execPath, '-e', "require('node:fs').mkdirSync('dist', { recursive: true }); require('node:fs').writeFileSync('dist/index.html', '<main>Diag</main>')"],
+      outputDirectory: 'dist',
+    },
+  }))
+
+  try {
+    await buildSite({ toolsDir, catalogDir, outputDir })
+    const headers = await readFile(path.join(outputDir, '_headers'), 'utf8')
+    assert.match(headers, /^\/tools\/p2p-network-diagnostics\/\*/m)
+    assert.match(headers, /^\/tools\/p2p-network-diagnostics\/cli\/\*/m)
+    assert.match(headers, /Cache-Control: public, max-age=31536000, immutable/)
+    assert.match(headers, /X-Content-Type-Options: nosniff/)
+  } finally {
+    await rm(fixtureRoot, { recursive: true, force: true })
+  }
+})
+
 test('builds every registered browser tool and writes entries in slug order', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'tool-set-build-site-'))
   const toolsDir = path.join(fixtureRoot, 'tools')

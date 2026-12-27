@@ -16,7 +16,8 @@
     "binding": "ASSETS",
     "run_worker_first": [
       "/tools/random-persona-generator/api/*",
-      "/tools/p2p-transfer/api/*"
+      "/tools/p2p-transfer/api/*",
+      "/tools/p2p-network-diagnostics/api/*"
     ],
     "directory": "./site",
     "html_handling": "auto-trailing-slash",
@@ -27,6 +28,10 @@
       {
         "name": "P2P_SIGNALING",
         "class_name": "P2pSignalingHub"
+      },
+      {
+        "name": "P2P_DIAG_HUB",
+        "class_name": "P2pDiagHub"
       }
     ]
   },
@@ -35,6 +40,12 @@
       "tag": "v1",
       "new_sqlite_classes": [
         "P2pSignalingHub"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "P2pDiagHub"
       ]
     }
   ],
@@ -59,6 +70,10 @@
           {
             "name": "P2P_SIGNALING",
             "class_name": "P2pSignalingHub"
+          },
+          {
+            "name": "P2P_DIAG_HUB",
+            "class_name": "P2pDiagHub"
           }
         ]
       }

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "kind": "browser",
+  "category": "网络诊断",
+  "actionLabel": "开始诊断",
+  "name": "P2P 网络诊断",
+  "summary": "面向游戏联机前的纯 UDP 直连路径诊断工具，穷举成员间兼容网络路径并比较双向延迟、丢包与抖动。",
+  "dev": {
+    "command": ["pnpm", "run", "dev", "--host", "{host}", "--port", "{port}", "--strictPort", "--base", "{basePath}"],
+    "install": ["pnpm", "install", "--frozen-lockfile"],
+    "environment": { "TOOL_HMR_CLIENT_PORT": "{rootPort}" },
+    "hmr": true,
+    "watch": ["src", "shared", "worker", "cli/src", "index.html", "vite.config.ts"]
+  },
+  "build": {
+    "install": ["pnpm", "install", "--frozen-lockfile"],
+    "command": ["pnpm", "run", "build"],
+    "outputDirectory": "dist"
+  }
+}

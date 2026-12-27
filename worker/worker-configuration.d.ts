@@ -5,17 +5,19 @@ interface __BaseEnv_Env {
 	ASSETS: Fetcher;
 	PERSONA_DATASET_VERSION: "5b4cd35ab46490c1da1bd2b5a2324d6f871be180";
 	P2P_SIGNALING: DurableObjectNamespace<import("./index").P2pSignalingHub>;
+	P2P_DIAG_HUB: DurableObjectNamespace<import("./index").P2pDiagHub>;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
 		mainModule: typeof import("./index");
-		durableNamespaces: "P2pSignalingHub";
+		durableNamespaces: "P2pSignalingHub" | "P2pDiagHub";
 	}
 	interface LocalEnv {
 		PERSONAS_DB: D1Database;
 		ASSETS: Fetcher;
 		PERSONA_DATASET_VERSION: "5b4cd35ab46490c1da1bd2b5a2324d6f871be180";
 		P2P_SIGNALING: DurableObjectNamespace<import("./index").P2pSignalingHub>;
+		P2P_DIAG_HUB: DurableObjectNamespace<import("./index").P2pDiagHub>;
 	}
 	interface Env extends __BaseEnv_Env {}
 }

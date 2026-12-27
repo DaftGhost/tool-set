@@ -155,8 +155,9 @@ export async function buildSite({
 
   await validatePublishedToolOutputs(resolvedOutputDir, tools.map(({ slug }) => slug))
   await writeFile(path.join(resolvedOutputDir, 'tools.json'), `${JSON.stringify({ schemaVersion: 1, tools }, null, 2)}\n`)
+  const headerBlocks = []
   if (tools.some((tool) => tool.slug === 'p2p-transfer')) {
-    const headers = [
+    headerBlocks.push([
       '/tools/p2p-transfer/*',
       '  X-Frame-Options: DENY',
       '  X-Content-Type-Options: nosniff',
@@ -164,8 +165,24 @@ export async function buildSite({
       '  Permissions-Policy: camera=(self), microphone=(), geolocation=()',
       "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
       '',
-    ].join('\n')
-    await writeFile(path.join(resolvedOutputDir, '_headers'), headers)
+    ].join('\n'))
+  }
+  if (tools.some((tool) => tool.slug === 'p2p-network-diagnostics')) {
+    headerBlocks.push([
+      '/tools/p2p-network-diagnostics/*',
+      '  X-Frame-Options: DENY',
+      '  X-Content-Type-Options: nosniff',
+      '  Referrer-Policy: no-referrer',
+      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      '',
+      '/tools/p2p-network-diagnostics/cli/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
+      '  X-Content-Type-Options: nosniff',
+      '',
+    ].join('\n'))
+  }
+  if (headerBlocks.length > 0) {
+    await writeFile(path.join(resolvedOutputDir, '_headers'), headerBlocks.join('\n'))
   }
 }
 

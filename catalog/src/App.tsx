@@ -14,6 +14,7 @@ class ToolGlyph {
     if (glyph === 'shield') return ToolGlyph.shield()
     if (glyph === 'person') return ToolGlyph.person()
     if (glyph === 'transfer') return ToolGlyph.transfer()
+    if (glyph === 'mesh') return ToolGlyph.mesh()
     return ToolGlyph.square()
   }
 
@@ -53,6 +54,17 @@ class ToolGlyph {
     return (
       <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none">
         <path d="M5 8.5h13m0 0-3.2-3.2M18 8.5l-3.2 3.2M19 15.5H6m0 0 3.2-3.2M6 15.5l3.2 3.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    )
+  }
+
+  static mesh() {
+    return (
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none">
+        <path d="M12 5.5 6.5 16.5h11L12 5.5Z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" />
+        <circle cx="12" cy="5.5" r="2" fill="currentColor" />
+        <circle cx="6.5" cy="16.5" r="2" fill="currentColor" />
+        <circle cx="17.5" cy="16.5" r="2" fill="currentColor" />
       </svg>
     )
   }
