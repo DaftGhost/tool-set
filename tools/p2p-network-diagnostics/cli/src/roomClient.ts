@@ -151,6 +151,11 @@ export class DiagRoomClient {
       this.emitState('connected')
       return
     }
+    if (message.type === 'member_renamed' && message.memberId === this.memberId) {
+      this.displayName = message.displayName
+      this.emitState('connected')
+      return
+    }
     if (message.type === 'refresh_candidates') {
       if (message.reason === 'manual-retest') {
         this.completedPathsInBatch = 0

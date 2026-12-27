@@ -7,14 +7,13 @@ import {
   DEFAULT_MAX_ROOMS,
   JOIN_ROOM_RATE_LIMIT,
   MAX_WS_MESSAGE_BYTES,
-  PATH_HARD_TIMEOUT_MS,
-  RATE_EVENT_RETENTION_MS,
   REJOIN_GRACE_MS,
   ROOM_IDLE_TTL_MS,
   WS_WEB_SUBPROTOCOL,
 } from '../shared/constants.ts'
-import { buildCliCommand, isValidRoomId, parseCliMessage } from '../shared/protocol.ts'
+import { buildCliCommand, isValidRoomId, normalizeDisplayName, parseCliMessage } from '../shared/protocol.ts'
 import { dispatchCliMessage } from './hubCliMessages.ts'
+import { hasDuplicateDisplayName, renameActiveMember } from './hubMemberActions.ts'
 import {
   constantTimeEqual,
   createIpHasher,
@@ -30,7 +29,7 @@ import {
 import type { HubStateLike, HubWebSocketLike, SocketAttachment } from './hubHelpers.ts'
 import { markCliOffline, triggerRetest } from './hubProbeFlow.ts'
 import { buildRoomSnapshot, ensureDiagSchema, rowToMemberSnapshot } from './hubQueries.ts'
-import type { MemberRow, ProbePathRow, RoomRow } from './hubQueries.ts'
+import type { MemberRow, RoomRow } from './hubQueries.ts'
 import { DiagHubRuntime } from './hubRuntime.ts'
 
 export type { HubStateLike }
@@ -148,10 +147,11 @@ export class P2pDiagHub {
         now + this.rt.idleTtlMs,
       )
       this.rt.sql.exec(
-        "INSERT INTO members (room_id, member_id, display_name, avatar_color_index, status, web_token_hash, cli_token_hash, joined_at) VALUES (?, ?, ?, 0, 'active', ?, ?, ?)",
+        "INSERT INTO members (room_id, member_id, display_name, display_name_norm, avatar_color_index, status, web_token_hash, cli_token_hash, joined_at) VALUES (?, ?, ?, ?, 0, 'active', ?, ?, ?)",
         roomId,
         memberId,
         displayName,
+        normalizeDisplayName(displayName) ?? '',
         webTokenHash,
         cliTokenHash,
         now,
@@ -200,12 +200,17 @@ export class P2pDiagHub {
     const displayName = typeof body.displayName === 'string' && body.displayName.trim() !== ''
       ? body.displayName.trim().slice(0, 24)
       : defaultDisplayName(activeCount)
+    const displayNameNorm = normalizeDisplayName(displayName) ?? ''
+    if (hasDuplicateDisplayName(this.rt, roomId, displayNameNorm)) {
+      return jsonResponse({ error: 'DUPLICATE_DISPLAY_NAME', message: '房间内已有同名成员，请修改昵称后再加入。' }, 409)
+    }
 
     this.rt.sql.exec(
-      "INSERT INTO members (room_id, member_id, display_name, avatar_color_index, status, web_token_hash, cli_token_hash, joined_at) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
+      "INSERT INTO members (room_id, member_id, display_name, display_name_norm, avatar_color_index, status, web_token_hash, cli_token_hash, joined_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
       roomId,
       memberId,
       displayName,
+      displayNameNorm,
       activeCount % AVATAR_COLOR_COUNT,
       webTokenHash,
       cliTokenHash,
@@ -255,6 +260,18 @@ export class P2pDiagHub {
     this.rt.touchRoom(roomId)
     await this.rt.scheduleNextAlarm()
     return jsonResponse({ ok: true })
+  }
+
+  private async handleRenameMember(roomId: string, request: Request): Promise<Response> {
+    const token = parseBearerToken(request.headers.get('authorization'))
+    if (!token) return jsonResponse({ error: 'UNAUTHORIZED', message: '缺少有效凭证。' }, 401)
+    const member = await this.authenticateMember(roomId, token, 'web')
+    if (!member) return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
+    const body = await request.json().catch(() => ({})) as { displayName?: unknown }
+    const result = renameActiveMember(this.rt, roomId, member.member_id, body.displayName)
+    if (!result.ok) return jsonResponse({ error: result.error, message: result.message }, result.status)
+    await this.rt.scheduleNextAlarm()
+    return jsonResponse({ ok: true, displayName: result.displayName })
   }
 
   private async handleRetest(roomId: string, request: Request): Promise<Response> {
@@ -336,7 +353,7 @@ export class P2pDiagHub {
     const pathname = new URL(request.url).pathname
     if (request.method === 'POST' && pathname === '/rooms') return this.handleCreateRoom(request)
 
-    const match = pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{6,32})(?:\/(join|leave|retest|ws\/web|ws\/cli))?$/)
+    const match = pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{6,32})(?:\/(join|leave|retest|member|ws\/web|ws\/cli))?$/)
     if (!match) return jsonResponse({ error: 'NOT_FOUND', message: '接口不存在。' }, 404)
     const roomId = match[1]!
     const action = match[2]
@@ -344,6 +361,7 @@ export class P2pDiagHub {
 
     if (request.method === 'POST' && action === 'join') return this.handleJoinRoom(roomId, request)
     if (request.method === 'POST' && action === 'leave') return this.handleLeaveRoom(roomId, request)
+    if (request.method === 'PATCH' && action === 'member') return this.handleRenameMember(roomId, request)
     if (request.method === 'POST' && action === 'retest') return this.handleRetest(roomId, request)
     if (request.method === 'DELETE' && !action) return this.handleDeleteRoom(roomId, request)
     if (request.method === 'GET' && action === 'ws/web') return this.handleWebSocketUpgrade(roomId, 'web', request)
@@ -372,39 +390,6 @@ export class P2pDiagHub {
   }
 
   async alarm(): Promise<void> {
-    const now = this.rt.now()
-    const expiredRooms = this.rt.sql.exec<RoomRow>('SELECT * FROM rooms WHERE expires_at <= ?', now).toArray()
-    for (const room of expiredRooms) this.rt.destroyRoom(room.room_id, 'idle-timeout')
-
-    const expiredMembers = this.rt.sql.exec<MemberRow>(
-      "SELECT * FROM members WHERE status = 'left' AND purge_at IS NOT NULL AND purge_at <= ?",
-      now,
-    ).toArray()
-    for (const member of expiredMembers) {
-      this.rt.sql.exec('DELETE FROM probe_paths WHERE room_id = ? AND (member_a = ? OR member_b = ?)', member.room_id, member.member_id, member.member_id)
-      this.rt.sql.exec('DELETE FROM candidates WHERE room_id = ? AND member_id = ?', member.room_id, member.member_id)
-      this.rt.sql.exec('DELETE FROM members WHERE room_id = ? AND member_id = ?', member.room_id, member.member_id)
-    }
-
-    const stuckPaths = this.rt.sql.exec<ProbePathRow>(
-      "SELECT * FROM probe_paths WHERE state = 'running' AND started_at IS NOT NULL AND started_at <= ?",
-      now - PATH_HARD_TIMEOUT_MS,
-    ).toArray()
-    const touchedRooms = new Set<string>()
-    for (const path of stuckPaths) {
-      this.rt.sql.exec(
-        "UPDATE probe_paths SET state = 'timeout', phase = NULL, finished_at = ?, error_reason = 'hard-timeout' WHERE room_id = ? AND path_key = ?",
-        now,
-        path.room_id,
-        path.path_key,
-      )
-      this.rt.sendToCli(path.room_id, path.member_a, { type: 'probe_cancel', pathKey: path.path_key, sessionId: path.session_id, reason: 'hard-timeout' })
-      this.rt.sendToCli(path.room_id, path.member_b, { type: 'probe_cancel', pathKey: path.path_key, sessionId: path.session_id, reason: 'hard-timeout' })
-      this.rt.broadcastPathRow(path.room_id, path.path_key)
-      touchedRooms.add(path.room_id)
-    }
-    for (const roomId of touchedRooms) this.rt.pumpQueue(roomId)
-    this.rt.sql.exec('DELETE FROM rate_events WHERE created_at < ?', now - RATE_EVENT_RETENTION_MS)
-    await this.rt.scheduleNextAlarm()
+    await this.rt.runAlarmMaintenance()
   }
 }

@@ -29,6 +29,8 @@ export interface MemberRow {
   room_id: string
   member_id: string
   display_name: string
+  display_name_norm?: string
+  custom_name?: number
   avatar_color_index: number
   device_name: string | null
   device_name_norm: string | null
@@ -102,6 +104,8 @@ export function ensureDiagSchema(sql: SqlStorageLike): void {
       room_id TEXT NOT NULL,
       member_id TEXT NOT NULL,
       display_name TEXT NOT NULL,
+      display_name_norm TEXT NOT NULL DEFAULT '',
+      custom_name INTEGER NOT NULL DEFAULT 0,
       avatar_color_index INTEGER NOT NULL DEFAULT 0,
       device_name TEXT,
       device_name_norm TEXT,
@@ -179,6 +183,17 @@ export function ensureDiagSchema(sql: SqlStorageLike): void {
   sql.exec('CREATE INDEX IF NOT EXISTS idx_probe_paths_pair ON probe_paths(room_id, pair_key)')
   sql.exec('CREATE INDEX IF NOT EXISTS idx_probe_paths_state ON probe_paths(room_id, state)')
   sql.exec('CREATE INDEX IF NOT EXISTS idx_candidates_member ON candidates(room_id, member_id)')
+  // Forward-compatible migration for existing local Durable Object SQLite state.
+  for (const alter of [
+    "ALTER TABLE members ADD COLUMN display_name_norm TEXT NOT NULL DEFAULT ''",
+    'ALTER TABLE members ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0',
+  ]) {
+    try {
+      sql.exec(alter)
+    } catch {
+      // Column already exists.
+    }
+  }
 }
 
 export function rowToCandidate(row: CandidateRow): Candidate {

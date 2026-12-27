@@ -290,4 +290,41 @@ export class DiagHubRuntime {
       this.broadcastPathRow(roomId, path.path_key, candidateMap)
     }
   }
+
+  async runAlarmMaintenance(): Promise<void> {
+    const now = this.now()
+    const expiredRooms = this.sql.exec<RoomRow>('SELECT * FROM rooms WHERE expires_at <= ?', now).toArray()
+    for (const room of expiredRooms) this.destroyRoom(room.room_id, 'idle-timeout')
+
+    const expiredMembers = this.sql.exec<MemberRow>(
+      "SELECT * FROM members WHERE status = 'left' AND purge_at IS NOT NULL AND purge_at <= ?",
+      now,
+    ).toArray()
+    for (const member of expiredMembers) {
+      this.sql.exec('DELETE FROM probe_paths WHERE room_id = ? AND (member_a = ? OR member_b = ?)', member.room_id, member.member_id, member.member_id)
+      this.sql.exec('DELETE FROM candidates WHERE room_id = ? AND member_id = ?', member.room_id, member.member_id)
+      this.sql.exec('DELETE FROM members WHERE room_id = ? AND member_id = ?', member.room_id, member.member_id)
+    }
+
+    const stuckPaths = this.sql.exec<ProbePathRow>(
+      "SELECT * FROM probe_paths WHERE state = 'running' AND started_at IS NOT NULL AND started_at <= ?",
+      now - PATH_HARD_TIMEOUT_MS,
+    ).toArray()
+    const touchedRooms = new Set<string>()
+    for (const path of stuckPaths) {
+      this.sql.exec(
+        "UPDATE probe_paths SET state = 'timeout', phase = NULL, finished_at = ?, error_reason = 'hard-timeout' WHERE room_id = ? AND path_key = ?",
+        now,
+        path.room_id,
+        path.path_key,
+      )
+      this.sendToCli(path.room_id, path.member_a, { type: 'probe_cancel', pathKey: path.path_key, sessionId: path.session_id, reason: 'hard-timeout' })
+      this.sendToCli(path.room_id, path.member_b, { type: 'probe_cancel', pathKey: path.path_key, sessionId: path.session_id, reason: 'hard-timeout' })
+      this.broadcastPathRow(path.room_id, path.path_key)
+      touchedRooms.add(path.room_id)
+    }
+    for (const roomId of touchedRooms) this.pumpQueue(roomId)
+    this.sql.exec('DELETE FROM rate_events WHERE created_at < ?', now - RATE_EVENT_RETENTION_MS)
+    await this.scheduleNextAlarm()
+  }
 }

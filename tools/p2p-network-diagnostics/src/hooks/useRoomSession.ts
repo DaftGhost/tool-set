@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { API_PREFIX, WS_AUTH_PROTOCOL_PREFIX, WS_WEB_SUBPROTOCOL } from '../../shared/constants.ts'
 import type { RoomSnapshot, ServerToWebMessage } from '../../shared/protocol.ts'
+import { loadOrGenerateNickname, saveCustomNickname } from '../utils/deviceName.ts'
 
 export interface ActiveSessionMeta {
   roomId: string
@@ -18,8 +19,9 @@ export interface UseRoomSessionResult {
   connectionState: 'idle' | 'connecting' | 'connected' | 'closed'
   error: string | null
   closedReason: string | null
-  createRoom: (displayName: string) => Promise<void>
-  joinRoom: (roomId: string, displayName: string) => Promise<void>
+  createRoom: (displayName?: string) => Promise<void>
+  joinRoom: (roomId: string, displayName?: string) => Promise<void>
+  renameSelf: (displayName: string) => Promise<string | null>
   leaveRoom: () => Promise<void>
   closeRoom: () => Promise<void>
   triggerRetest: (targetMemberId?: string) => Promise<void>
@@ -44,6 +46,12 @@ export function applyServerMessage(prev: RoomSnapshot | null, message: ServerToW
       ...prev,
       members: prev.members.filter((m) => m.memberId !== message.memberId),
       pairs: prev.pairs.filter((p) => p.memberA !== message.memberId && p.memberB !== message.memberId),
+    }
+  }
+  if (message.type === 'member_renamed') {
+    return {
+      ...prev,
+      members: prev.members.map((m) => (m.memberId === message.memberId ? { ...m, displayName: message.displayName } : m)),
     }
   }
   if (message.type === 'member_cli_status') {
@@ -126,9 +134,12 @@ export function useRoomSession(): UseRoomSessionResult {
           const msg = JSON.parse(event.data) as ServerToWebMessage
           if (msg.type === 'room_closed') {
             closedByServer = true
-            setClosedReason(msg.reason === 'idle-timeout' ? '房间因 5 分钟无活动已自动销毁。' : '房间已关闭。')
+            setClosedReason(msg.reason === 'idle-timeout' ? '房间已过期。' : '房间已关闭。')
             setConnectionState('closed')
             return
+          }
+          if (msg.type === 'member_renamed' && msg.memberId === session.memberId) {
+            setSession((prev) => (prev ? { ...prev, displayName: msg.displayName } : prev))
           }
           setSnapshot((prev) => applyServerMessage(prev, msg))
         } catch {
@@ -155,9 +166,12 @@ export function useRoomSession(): UseRoomSessionResult {
     }
   }, [session])
 
-  const createRoom = useCallback(async (displayName: string) => {
+  const createRoom = useCallback(async (rawDisplayName?: string) => {
     setError(null)
     setClosedReason(null)
+    const displayName = (rawDisplayName && rawDisplayName.trim() !== '')
+      ? rawDisplayName.trim().slice(0, 24)
+      : loadOrGenerateNickname().nickname
     try {
       const response = await fetch(`${API_PREFIX}/rooms`, {
         method: 'POST',
@@ -175,7 +189,7 @@ export function useRoomSession(): UseRoomSessionResult {
     }
   }, [])
 
-  const joinRoom = useCallback(async (roomId: string, displayName: string) => {
+  const joinRoom = useCallback(async (roomId: string, rawDisplayName?: string) => {
     setError(null)
     setClosedReason(null)
     const cleanId = roomId.trim()
@@ -183,6 +197,9 @@ export function useRoomSession(): UseRoomSessionResult {
       setError('请输入房间 ID。')
       return
     }
+    const displayName = (rawDisplayName && rawDisplayName.trim() !== '')
+      ? rawDisplayName.trim().slice(0, 24)
+      : loadOrGenerateNickname().nickname
     try {
       const response = await fetch(`${API_PREFIX}/rooms/${encodeURIComponent(cleanId)}/join`, {
         method: 'POST',
@@ -199,6 +216,28 @@ export function useRoomSession(): UseRoomSessionResult {
       setError('网络请求失败，请检查连接后重试。')
     }
   }, [])
+
+  const renameSelf = useCallback(async (displayName: string): Promise<string | null> => {
+    if (!session) return '未加入房间。'
+    const trimmed = displayName.trim()
+    if (!trimmed) return '昵称不能为空。'
+    try {
+      const response = await fetch(`${API_PREFIX}/rooms/${encodeURIComponent(session.roomId)}/member`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${session.webToken}` },
+        body: JSON.stringify({ displayName: trimmed }),
+      })
+      const payload = await response.json().catch(() => ({})) as { displayName?: string; message?: string }
+      if (!response.ok || !payload.displayName) {
+        return payload.message ?? '修改昵称失败。'
+      }
+      setSession((prev) => (prev ? { ...prev, displayName: payload.displayName! } : prev))
+      saveCustomNickname(payload.displayName)
+      return null
+    } catch {
+      return '网络请求失败，请重试。'
+    }
+  }, [session])
 
   const leaveRoom = useCallback(async () => {
     if (!session) return
@@ -259,6 +298,7 @@ export function useRoomSession(): UseRoomSessionResult {
     closedReason,
     createRoom,
     joinRoom,
+    renameSelf,
     leaveRoom,
     closeRoom,
     triggerRetest,

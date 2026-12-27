@@ -138,6 +138,34 @@ describe('P2pDiagHub single-instance SQLite Durable Object', () => {
     expect(overflowMember.data.error).toBe('ROOM_FULL')
   })
 
+  it('rejects duplicate nicknames on join and allows unique rename via PATCH /member', async () => {
+    const h = createHarness()
+    const room = await h.createRoom('MacBook-WiFi')
+    const webHost = await h.connectWeb(room.data.roomId, room.data.webToken)
+
+    const dupJoin = await h.joinRoom(room.data.roomId, '  macbook-wifi ')
+    expect(dupJoin.status).toBe(409)
+    expect(dupJoin.data.error).toBe('DUPLICATE_DISPLAY_NAME')
+
+    const bob = await h.joinRoom(room.data.roomId, 'Linux-Chrome')
+    expect(bob.status).toBe(201)
+
+    const dupRename = await h.hub.fetch(new Request(`https://p2p-diag.internal/rooms/${room.data.roomId}/member`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${bob.data.webToken}` },
+      body: JSON.stringify({ displayName: 'MacBook-WiFi' }),
+    }))
+    expect(dupRename.status).toBe(409)
+
+    const okRename = await h.hub.fetch(new Request(`https://p2p-diag.internal/rooms/${room.data.roomId}/member`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${bob.data.webToken}` },
+      body: JSON.stringify({ displayName: 'Studio-PC' }),
+    }))
+    expect(okRename.status).toBe(200)
+    expect(webHost.messages<ServerToWebMessage>().some((m) => m.type === 'member_renamed' && m.memberId === bob.data.memberId && m.displayName === 'Studio-PC')).toBe(true)
+  })
+
   it('destroys rooms after 5 minutes of inactivity via alarm()', async () => {
     const h = createHarness()
     const created = await h.createRoom('Host')
@@ -166,6 +194,7 @@ describe('P2pDiagHub single-instance SQLite Durable Object', () => {
 
     await h.hub.webSocketMessage(cliA, JSON.stringify({ type: 'cli_hello', cliVersion: '0.1.0', deviceName: 'PC-A', platform: 'linux', arch: 'x64', nodeVersion: '24' }))
     await h.hub.webSocketMessage(cliB, JSON.stringify({ type: 'cli_hello', cliVersion: '0.1.0', deviceName: 'PC-B', platform: 'linux', arch: 'x64', nodeVersion: '24' }))
+    expect(webA.messages<ServerToWebMessage>().some((m) => m.type === 'member_renamed')).toBe(false)
     await h.hub.webSocketMessage(cliA, JSON.stringify({
       type: 'candidates_update',
       generation: 1,

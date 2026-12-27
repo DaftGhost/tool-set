@@ -165,6 +165,7 @@ export type ServerToCliMessage =
     memberCount: number
   }
   | { type: 'room_member_count'; memberCount: number }
+  | { type: 'member_renamed'; memberId: string; displayName: string }
   | { type: 'refresh_candidates'; generation: number; reason: 'member-joined' | 'manual-retest'; targetMemberIds: string[] }
   | {
     type: 'probe_assign'
@@ -187,6 +188,7 @@ export type ServerToWebMessage =
   | { type: 'room_snapshot'; snapshot: RoomSnapshot }
   | { type: 'member_joined'; member: MemberSnapshot; reused: boolean }
   | { type: 'member_left'; memberId: string }
+  | { type: 'member_renamed'; memberId: string; displayName: string }
   | { type: 'member_cli_status'; memberId: string; cliConnected: boolean; lastCliSeenAt: number | null; deviceName: string | null }
   | { type: 'path_updated'; pairKey: string; path: ProbePathSnapshot }
   | { type: 'pair_reset'; pairKey: string; paths: ProbePathSnapshot[] }
@@ -216,6 +218,12 @@ export function normalizeDeviceName(raw: string | null | undefined): string | nu
   if (!raw) return null
   const normalized = raw.trim().replace(/\s+/g, ' ').toLowerCase()
   return normalized.length > 0 ? normalized.slice(0, 128) : null
+}
+
+export function normalizeDisplayName(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const normalized = raw.trim().replace(/\s+/g, ' ').toLowerCase()
+  return normalized.length > 0 ? normalized.slice(0, 48) : null
 }
 
 export function areCandidatesCompatible(a: Candidate, b: Candidate): boolean {
