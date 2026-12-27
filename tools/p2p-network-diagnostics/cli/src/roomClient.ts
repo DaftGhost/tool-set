@@ -313,17 +313,34 @@ export class DiagRoomClient {
       active.controller.abort()
     }
     this.runningProbes.clear()
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      if (notifyServer) {
+    const socket = this.ws
+    this.ws = null
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      if (socket.readyState === WebSocket.OPEN && notifyServer) {
         try {
-          this.send({ type: 'cli_graceful_disconnect', reason })
+          socket.send(JSON.stringify({ type: 'cli_graceful_disconnect', reason }))
         } catch {
           // Ignore send errors during shutdown.
         }
       }
-      this.ws.close(1000, reason)
+      await new Promise<void>((resolve) => {
+        let settled = false
+        const done = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(done, 300)
+        if (typeof timer.unref === 'function') timer.unref()
+        socket.addEventListener('close', done, { once: true })
+        try {
+          socket.close(1000, reason)
+        } catch {
+          done()
+        }
+      })
     }
-    this.ws = null
     this.pool.closeAll()
   }
 }

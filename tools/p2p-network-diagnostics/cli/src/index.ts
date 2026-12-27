@@ -60,18 +60,22 @@ export async function main(argv: string[]): Promise<void> {
   let tui: TerminalTui | null = null
 
   let viewingFileLogs = false
+  const onSigint = () => { void shutdown('sigint') }
+  const onSigterm = () => { void shutdown('sigterm') }
   const shutdown = async (reason: DisconnectReason, notifyServer = true) => {
     if (shuttingDown) return
     shuttingDown = true
+    process.off('SIGINT', onSigint)
+    process.off('SIGTERM', onSigterm)
     storage.log('INFO', `正在退出 CLI (${reason})…`)
     await client?.close(reason, { notifyServer })
     tui?.stop()
     await storage.close()
-    process.exitCode = 0
+    process.exit(0)
   }
 
-  process.once('SIGINT', () => { void shutdown('sigint') })
-  process.once('SIGTERM', () => { void shutdown('sigterm') })
+  process.once('SIGINT', onSigint)
+  process.once('SIGTERM', onSigterm)
 
   tui = new TerminalTui(
     {

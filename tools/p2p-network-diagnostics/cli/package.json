@@ -1,6 +1,6 @@
 {
   "name": "p2p-diagnostics-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency Node.js CLI for P2P UDP network diagnostics",
   "type": "module",
   "engines": {

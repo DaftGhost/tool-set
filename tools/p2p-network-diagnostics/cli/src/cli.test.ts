@@ -5,9 +5,10 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { classifyInterface, isExcludedAddress } from './network.ts'
 import { runUdpPathProbe } from './probeEngine.ts'
+import { DiagRoomClient } from './roomClient.ts'
 import { LocalTempStorage } from './storage.ts'
 import { parseStunBindingResponse } from './stun.ts'
-import { renderTuiFrame } from './tui.ts'
+import { renderTuiFrame, TerminalTui } from './tui.ts'
 import { decodeUdpPacket, encodeUdpPacket, PacketType } from './udpPacket.ts'
 
 async function bindLoopback(): Promise<dgram.Socket> {
@@ -159,5 +160,51 @@ describe('CLI network, STUN, UDP probe, storage, and TUI', () => {
     expect(frame).not.toContain('4/8')
     expect(frame).toContain('150/300')
     expect(frame).toContain('█')
+  })
+
+  it('closes promptly even when WebSocket handshake never completes and stops TUI cleanly', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'p2p-diag-close-'))
+    const storage = new LocalTempStorage(tmpDir)
+    await storage.init()
+    const client = new DiagRoomClient({
+      serverOrigin: 'https://example.invalid',
+      cliToken: 'ybr28EL9g3_nunGO8z6Z4w',
+      storage,
+      onStateChange: () => {},
+      onRoomClosed: () => {},
+    })
+    const listeners = new Map<string, () => void>()
+    const fakeWs = {
+      readyState: WebSocket.CONNECTING,
+      send() {},
+      close() {},
+      addEventListener(event: string, fn: () => void) { listeners.set(event, fn) },
+    }
+    ;(client as unknown as { ws: unknown }).ws = fakeWs
+
+    const tui = new TerminalTui({
+      version: '0.1.1',
+      roomId: 'r_test',
+      displayName: 'A',
+      deviceName: 'pc',
+      memberCount: 1,
+      wsStatus: 'connecting',
+      reusedPairsCount: 0,
+      completedPathsInBatch: 0,
+      totalPathsInBatch: 0,
+      activeProbes: [],
+      activeView: 'status',
+      batches: [],
+      logs: [],
+      logScrollOffset: 0,
+    }, { onRetest: () => {}, onRefreshResults: () => {}, onRefreshLogs: () => {}, onExit: () => {} })
+    tui.start()
+
+    const started = Date.now()
+    await client.close('tui-exit')
+    expect(Date.now() - started).toBeLessThan(600)
+    tui.stop()
+    await storage.close()
+    await fsp.rm(tmpDir, { recursive: true, force: true })
   })
 })

@@ -66,6 +66,7 @@ const serverOrigin = (process.env.P2P_DIAG_SERVER_ORIGIN ?? '').trim().replace(/
 const buildConfigOut = path.join(cliDistDir, 'cli', 'src', 'buildConfig.js')
 fs.writeFileSync(buildConfigOut, `export const BUILTIN_SERVER_ORIGIN = ${JSON.stringify(serverOrigin)}\n`)
 fs.chmodSync(path.join(cliDir, 'bin', 'p2p-diag.mjs'), 0o755)
+fs.rmSync(outDir, { recursive: true, force: true })
 fs.mkdirSync(outDir, { recursive: true })
 
 const files = [

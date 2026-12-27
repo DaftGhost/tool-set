@@ -13,7 +13,7 @@ describe('shared protocol helpers and validation', () => {
   it('builds a ready-to-run npx command referencing the versioned tarball', () => {
     const command = buildCliCommand('https://tools.example.com/', 'tok_xyz')
     expect(command).toBe(
-      'npx -y https://tools.example.com/packages/p2p-diagnostics-cli-0.1.0.tgz -t tok_xyz',
+      'npx -y https://tools.example.com/packages/p2p-diagnostics-cli-0.1.1.tgz -t tok_xyz',
     )
   })
 

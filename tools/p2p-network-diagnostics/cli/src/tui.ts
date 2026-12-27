@@ -260,6 +260,7 @@ export class TerminalTui {
     }
     if (process.stdin.setRawMode) process.stdin.setRawMode(false)
     process.stdin.pause()
+    if (typeof process.stdin.unref === 'function') process.stdin.unref()
     process.stdout.write('\x1b[?25h\x1b[?1049l')
   }
 }
