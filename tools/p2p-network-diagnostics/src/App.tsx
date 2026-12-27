@@ -115,13 +115,11 @@ export default function App() {
             <RoomHeader
               session={room.session}
               memberCount={Math.max(1, members.length)}
-              isHost={selfMember?.isHost ?? false}
               selfCliConnected={selfMember?.cliConnected ?? false}
               wsConnectionState={room.connectionState}
               onRenameSelf={room.renameSelf}
               onRetestAll={() => void room.triggerRetest()}
               onLeave={() => void room.leaveRoom()}
-              onCloseRoom={() => void room.closeRoom()}
             />
 
             {room.closedReason && (

@@ -291,4 +291,66 @@ describe('P2pDiagHub single-instance SQLite Durable Object', () => {
     const leftRows = h.db.prepare("SELECT * FROM members WHERE status = 'left'").all()
     expect(leftRows).toHaveLength(0)
   })
+
+  it('removes DELETE /rooms/:roomId and omits host fields from snapshots', async () => {
+    const h = createHarness()
+    const created = await h.createRoom('Alice')
+    const webWs = await h.connectWeb(created.data.roomId, created.data.webToken)
+    const snapshotMsg = webWs.messages<ServerToWebMessage>().find((m) => m.type === 'room_snapshot')
+    expect(snapshotMsg?.type).toBe('room_snapshot')
+    if (snapshotMsg?.type === 'room_snapshot') {
+      expect('hostMemberId' in snapshotMsg.snapshot.roomMeta).toBe(false)
+      expect(snapshotMsg.snapshot.members.every((m) => !('isHost' in m))).toBe(true)
+    }
+
+    const delRes = await h.hub.fetch(new Request(`https://p2p-diag.internal/rooms/${created.data.roomId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${created.data.webToken}` },
+    }))
+    expect(delRes.status).toBe(404)
+    const count = h.db.prepare('SELECT COUNT(*) AS cnt FROM rooms').get() as { cnt: number }
+    expect(count.cnt).toBe(1)
+  })
+
+  it('migrates legacy rooms table by dropping host_member_id column', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`
+      CREATE TABLE rooms (
+        room_id TEXT PRIMARY KEY,
+        max_members INTEGER NOT NULL DEFAULT 8,
+        max_concurrency_per_device INTEGER NOT NULL DEFAULT 2,
+        host_member_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_active_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `)
+    const state: HubStateLike = {
+      storage: {
+        sql: {
+          exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
+            const stmt = db.prepare(query)
+            if (query.trim().toUpperCase().startsWith('SELECT')) {
+              return { toArray: () => stmt.all(...(bindings as Array<string | number | null>)) as T[] }
+            }
+            stmt.run(...(bindings as Array<string | number | null>))
+            return { toArray: () => [] as T[] }
+          },
+        },
+        async setAlarm() {},
+        async deleteAlarm() {},
+      },
+      acceptWebSocket() {},
+      getWebSockets() { return [] },
+    }
+    const hub = new P2pDiagHub(state, {}, { now: () => 1_700_000_000_000 })
+    const res = await hub.fetch(new Request('https://p2p-diag.internal/rooms', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-diag-origin': 'https://example.com' },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    }))
+    expect(res.status).toBe(201)
+  })
 })

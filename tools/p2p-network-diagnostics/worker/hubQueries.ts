@@ -17,7 +17,6 @@ export interface RoomRow {
   room_id: string
   max_members: number
   max_concurrency_per_device: number
-  host_member_id: string
   status: string
   created_at: number
   updated_at: number
@@ -91,7 +90,6 @@ export function ensureDiagSchema(sql: SqlStorageLike): void {
       room_id TEXT PRIMARY KEY,
       max_members INTEGER NOT NULL DEFAULT 8,
       max_concurrency_per_device INTEGER NOT NULL DEFAULT 2,
-      host_member_id TEXT NOT NULL,
       status TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
@@ -187,6 +185,7 @@ export function ensureDiagSchema(sql: SqlStorageLike): void {
   for (const alter of [
     "ALTER TABLE members ADD COLUMN display_name_norm TEXT NOT NULL DEFAULT ''",
     'ALTER TABLE members ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE rooms DROP COLUMN host_member_id',
   ]) {
     try {
       sql.exec(alter)
@@ -211,7 +210,7 @@ export function rowToCandidate(row: CandidateRow): Candidate {
   }
 }
 
-export function rowToMemberSnapshot(row: MemberRow, hostMemberId: string): MemberSnapshot {
+export function rowToMemberSnapshot(row: MemberRow): MemberSnapshot {
   return {
     memberId: row.member_id,
     displayName: row.display_name,
@@ -221,7 +220,6 @@ export function rowToMemberSnapshot(row: MemberRow, hostMemberId: string): Membe
     cliVersion: row.cli_version,
     lastCliSeenAt: row.last_cli_seen_at,
     joinedAt: row.joined_at,
-    isHost: row.member_id === hostMemberId,
   }
 }
 
@@ -335,7 +333,6 @@ export function buildRoomSnapshot(
     roomId: room.room_id,
     maxMembers: room.max_members,
     maxConcurrencyPerDevice: room.max_concurrency_per_device,
-    hostMemberId: room.host_member_id,
     createdAt: room.created_at,
     updatedAt: room.updated_at,
     lastActiveAt: room.last_active_at,
@@ -345,7 +342,7 @@ export function buildRoomSnapshot(
   return {
     roomMeta,
     selfMemberId,
-    members: membersRows.map((row) => rowToMemberSnapshot(row, room.host_member_id)),
+    members: membersRows.map(rowToMemberSnapshot),
     pairs: [...pairMap.values()],
   }
 }

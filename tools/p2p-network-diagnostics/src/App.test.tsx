@@ -21,7 +21,6 @@ const memberA: MemberSnapshot = {
   cliVersion: '0.1.0',
   lastCliSeenAt: 1000,
   joinedAt: 1000,
-  isHost: true,
 }
 
 const memberB: MemberSnapshot = {
@@ -33,7 +32,6 @@ const memberB: MemberSnapshot = {
   cliVersion: '0.1.0',
   lastCliSeenAt: 2000,
   joinedAt: 1500,
-  isHost: false,
 }
 
 const reachablePath: ProbePathSnapshot = {
@@ -59,7 +57,7 @@ const reachablePath: ProbePathSnapshot = {
 describe('P2P network diagnostics Web UI', () => {
   it('keeps member data when CLI goes offline and removes it immediately when member leaves', () => {
     const initial: RoomSnapshot = {
-      roomMeta: { roomId: 'r_test', maxMembers: 8, maxConcurrencyPerDevice: 2, hostMemberId: 'm_a', createdAt: 1, updatedAt: 1, lastActiveAt: 1, expiresAt: 300_001 },
+      roomMeta: { roomId: 'r_test', maxMembers: 8, maxConcurrencyPerDevice: 2, createdAt: 1, updatedAt: 1, lastActiveAt: 1, expiresAt: 300_001 },
       selfMemberId: 'm_a',
       members: [memberA, { ...memberB, cliConnected: true }],
       pairs: [{ pairKey: 'm_a|m_b', memberA: 'm_a', memberB: 'm_b', paths: [reachablePath] }],
@@ -110,12 +108,10 @@ describe('P2P network diagnostics Web UI', () => {
         <RoomHeader
           session={{ roomId: 'r_abc', memberId: 'm_a', displayName: 'Alice', webToken: 'w', cliCommand: 'npx test', maxMembers: 8, expiresAt: 1 }}
           memberCount={2}
-          isHost={true}
           selfCliConnected={true}
           onRenameSelf={onRename}
           onRetestAll={vi.fn()}
           onLeave={vi.fn()}
-          onCloseRoom={vi.fn()}
         />
         <TopologyGraph
           members={[memberA, memberB]}
@@ -128,6 +124,7 @@ describe('P2P network diagnostics Web UI', () => {
     )
     expect(screen.getByText('当前成员：2 人')).toBeInTheDocument()
     expect(screen.queryByText('2/8')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '关闭房间' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /Alice\s*编辑/ }))
     const input = screen.getByLabelText('编辑昵称')
     await user.clear(input)

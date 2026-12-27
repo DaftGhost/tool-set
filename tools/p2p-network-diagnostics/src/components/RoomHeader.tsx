@@ -7,25 +7,21 @@ const clipboard = new BrowserClipboard()
 interface RoomHeaderProps {
   session: ActiveSessionMeta
   memberCount: number
-  isHost: boolean
   selfCliConnected: boolean
   wsConnectionState?: 'idle' | 'connecting' | 'connected' | 'closed'
   onRenameSelf?: (displayName: string) => Promise<string | null>
   onRetestAll: () => void
   onLeave: () => void
-  onCloseRoom: () => void
 }
 
 export function RoomHeader({
   session,
   memberCount,
-  isHost,
   selfCliConnected,
   wsConnectionState = 'connected',
   onRenameSelf,
   onRetestAll,
   onLeave,
-  onCloseRoom,
 }: RoomHeaderProps) {
   const [copiedCommand, setCopiedCommand] = useState(false)
   const [copiedRoom, setCopiedRoom] = useState(false)
@@ -163,15 +159,6 @@ export function RoomHeader({
           >
             离开房间
           </button>
-          {isHost && (
-            <button
-              type="button"
-              className="min-h-control rounded-control border border-clay bg-clay px-3 text-label font-semibold text-on-deep transition-colors hover:bg-danger-deep"
-              onClick={onCloseRoom}
-            >
-              关闭房间
-            </button>
-          )}
         </div>
       </div>
 

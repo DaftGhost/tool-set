@@ -6,7 +6,7 @@ export type PathState = 'pending' | 'queued' | 'running' | 'reachable' | 'unreac
 export type ProbePhase = 'connectivity' | 'sampling'
 export type MemberStatus = 'active' | 'left'
 export type DisconnectReason = 'tui-exit' | 'sigint' | 'sigterm'
-export type RoomCloseReason = 'host-closed' | 'idle-timeout' | 'member-left' | 'expired'
+export type RoomCloseReason = 'idle-timeout' | 'member-left' | 'expired'
 
 export interface Candidate {
   candidateId: string
@@ -80,7 +80,6 @@ export interface MemberSnapshot {
   cliVersion: string | null
   lastCliSeenAt: number | null
   joinedAt: number
-  isHost: boolean
 }
 
 export interface PairSnapshot {
@@ -94,7 +93,6 @@ export interface RoomMetaSnapshot {
   roomId: string
   maxMembers: number
   maxConcurrencyPerDevice: number
-  hostMemberId: string
   createdAt: number
   updatedAt: number
   lastActiveAt: number

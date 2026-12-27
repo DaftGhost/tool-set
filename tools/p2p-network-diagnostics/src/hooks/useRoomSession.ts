@@ -23,7 +23,6 @@ export interface UseRoomSessionResult {
   joinRoom: (roomId: string, displayName?: string) => Promise<void>
   renameSelf: (displayName: string) => Promise<string | null>
   leaveRoom: () => Promise<void>
-  closeRoom: () => Promise<void>
   triggerRetest: (targetMemberId?: string) => Promise<void>
   clearError: () => void
 }
@@ -251,27 +250,6 @@ export function useRoomSession(): UseRoomSessionResult {
     setConnectionState('idle')
   }, [closeSocket, session])
 
-  const closeRoom = useCallback(async () => {
-    if (!session) return
-    try {
-      const response = await fetch(`${API_PREFIX}/rooms/${encodeURIComponent(session.roomId)}`, {
-        method: 'DELETE',
-        headers: { authorization: `Bearer ${session.webToken}` },
-      })
-      if (!response.ok) {
-        const payload = await response.json().catch(() => ({})) as { message?: string }
-        setError(payload.message ?? '关闭房间失败。')
-        return
-      }
-      closeSocket()
-      setSession(null)
-      setSnapshot(null)
-      setConnectionState('idle')
-    } catch {
-      setError('网络请求失败，关闭房间未完成。')
-    }
-  }, [closeSocket, session])
-
   const triggerRetest = useCallback(async (targetMemberId?: string) => {
     if (!session) return
     setError(null)
@@ -300,7 +278,6 @@ export function useRoomSession(): UseRoomSessionResult {
     joinRoom,
     renameSelf,
     leaveRoom,
-    closeRoom,
     triggerRetest,
     clearError: () => setError(null),
   }

@@ -136,11 +136,10 @@ export class P2pDiagHub {
       const checkRooms = this.rt.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM rooms WHERE status = 'open' AND expires_at > ?", this.rt.now()).toArray()[0]
       if (Number(checkRooms?.cnt ?? 0) >= this.rt.maxRooms) return false
       this.rt.sql.exec(
-        "INSERT INTO rooms (room_id, max_members, max_concurrency_per_device, host_member_id, status, created_at, updated_at, last_active_at, expires_at) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?)",
+        "INSERT INTO rooms (room_id, max_members, max_concurrency_per_device, status, created_at, updated_at, last_active_at, expires_at) VALUES (?, ?, ?, 'open', ?, ?, ?, ?)",
         roomId,
         this.rt.maxMembers,
         this.rt.maxConcurrency,
-        memberId,
         now,
         now,
         now,
@@ -220,7 +219,7 @@ export class P2pDiagHub {
     const member = this.rt.getActiveMember(roomId, memberId)!
     this.rt.broadcastWeb(roomId, {
       type: 'member_joined',
-      member: rowToMemberSnapshot(member, room.host_member_id),
+      member: rowToMemberSnapshot(member),
       reused: false,
     })
     this.rt.broadcastMemberCountToClis(roomId)
@@ -286,20 +285,6 @@ export class P2pDiagHub {
     return jsonResponse({ ok: true })
   }
 
-  private async handleDeleteRoom(roomId: string, request: Request): Promise<Response> {
-    const token = parseBearerToken(request.headers.get('authorization'))
-    if (!token) return jsonResponse({ error: 'UNAUTHORIZED', message: '缺少有效凭证。' }, 401)
-    const room = this.rt.getRoom(roomId)
-    if (!room) return jsonResponse({ error: 'ROOM_NOT_FOUND', message: '房间不存在。' }, 404)
-    const member = await this.authenticateMember(roomId, token, 'web')
-    if (!member || member.member_id !== room.host_member_id) {
-      return jsonResponse({ error: 'FORBIDDEN', message: '只有房主可以关闭房间。' }, 403)
-    }
-    this.rt.destroyRoom(roomId, 'host-closed')
-    await this.rt.scheduleNextAlarm()
-    return jsonResponse({ ok: true })
-  }
-
   private async handleWebSocketUpgrade(roomId: string, role: 'web' | 'cli', request: Request): Promise<Response> {
     const room = this.rt.getRoom(roomId)
     if (!room || room.expires_at <= this.rt.now()) {
@@ -353,7 +338,7 @@ export class P2pDiagHub {
     const pathname = new URL(request.url).pathname
     if (request.method === 'POST' && pathname === '/rooms') return this.handleCreateRoom(request)
 
-    const match = pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{6,32})(?:\/(join|leave|retest|member|ws\/web|ws\/cli))?$/)
+    const match = pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{6,32})\/(join|leave|retest|member|ws\/web|ws\/cli)$/)
     if (!match) return jsonResponse({ error: 'NOT_FOUND', message: '接口不存在。' }, 404)
     const roomId = match[1]!
     const action = match[2]
@@ -363,7 +348,6 @@ export class P2pDiagHub {
     if (request.method === 'POST' && action === 'leave') return this.handleLeaveRoom(roomId, request)
     if (request.method === 'PATCH' && action === 'member') return this.handleRenameMember(roomId, request)
     if (request.method === 'POST' && action === 'retest') return this.handleRetest(roomId, request)
-    if (request.method === 'DELETE' && !action) return this.handleDeleteRoom(roomId, request)
     if (request.method === 'GET' && action === 'ws/web') return this.handleWebSocketUpgrade(roomId, 'web', request)
     if (request.method === 'GET' && action === 'ws/cli') return this.handleWebSocketUpgrade(roomId, 'cli', request)
     return jsonResponse({ error: 'METHOD_NOT_ALLOWED', message: '不支持的请求方法。' }, 405)
