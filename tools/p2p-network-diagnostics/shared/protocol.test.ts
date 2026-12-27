@@ -11,9 +11,9 @@ describe('shared protocol helpers and validation', () => {
   })
 
   it('builds a ready-to-run npx command referencing the versioned tarball', () => {
-    const command = buildCliCommand('https://tools.example.com/', 'r_abc123', 'tok_xyz')
+    const command = buildCliCommand('https://tools.example.com/', 'tok_xyz')
     expect(command).toBe(
-      'npx --yes https://tools.example.com/tools/p2p-network-diagnostics/cli/p2p-network-diagnostics-cli-0.1.0.tgz --room r_abc123 --token tok_xyz --server https://tools.example.com',
+      'npx -y https://tools.example.com/packages/p2p-diagnostics-cli-0.1.0.tgz -t tok_xyz',
     )
   })
 

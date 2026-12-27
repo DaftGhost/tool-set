@@ -22,7 +22,8 @@ corepack pnpm run build
 ## CLI 打包与 TUI 方案实测评估
 
 本次采用**方案 B（零运行时依赖多文件编译 ESM + ANSI/VT100 自绘全屏 TUI）**：
-- 生成版本化包：`dist/cli/p2p-network-diagnostics-cli-0.1.0.tgz`（13 个文件，gzip 体积约 18.6 KB）。
+- 生成版本化包：`dist-cli/p2p-diagnostics-cli-0.1.0.tgz`（构建站点时发布到 `/packages/p2p-diagnostics-cli-0.1.0.tgz`；13 个文件，gzip 体积约 19 KB）。
+- 构建环境变量：`P2P_DIAG_SERVER_ORIGIN`（参考 `.env.example`）。在 Cloudflare Dashboard 的 **Settings → Build → Variables and secrets** 中配置后，构建 `.tgz` 时会自动将该域名内置为 CLI 默认服务地址，网页生成的 `npx` 命令无需携带 `--room` 或 `--server`。
 - 不依赖外部 npm registry，不引入原生扩展或 bundler，堆栈与源码一一对应，便于排查。
 - 实测支持 `tar -xzf` 解压后直接通过 `node package/bin/p2p-diag.mjs --version` 执行。
 

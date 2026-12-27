@@ -1,7 +1,7 @@
 export const API_PREFIX = '/tools/p2p-network-diagnostics/api'
-export const CLI_ASSET_PREFIX = '/tools/p2p-network-diagnostics/cli'
+export const CLI_ASSET_PREFIX = '/packages'
 export const TOOL_VERSION = '0.1.0'
-export const CLI_TARBALL_NAME = `p2p-network-diagnostics-cli-${TOOL_VERSION}.tgz`
+export const CLI_TARBALL_NAME = `p2p-diagnostics-cli-${TOOL_VERSION}.tgz`
 export const HUB_INSTANCE_NAME = 'global-diag-hub'
 
 export const DEFAULT_MAX_ROOMS = 5

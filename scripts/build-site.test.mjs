@@ -104,16 +104,18 @@ test('writes scoped security and immutable CLI cache _headers when p2p-network-d
     name: 'P2P Diagnostics',
     summary: 'P2P UDP network diagnostics tool.',
     build: {
-      command: [process.execPath, '-e', "require('node:fs').mkdirSync('dist', { recursive: true }); require('node:fs').writeFileSync('dist/index.html', '<main>Diag</main>')"],
+      command: [process.execPath, '-e', "const fs = require('node:fs'); fs.mkdirSync('dist', { recursive: true }); fs.writeFileSync('dist/index.html', '<main>Diag</main>'); fs.mkdirSync('dist-cli', { recursive: true }); fs.writeFileSync('dist-cli/p2p-diagnostics-cli-0.1.0.tgz', 'tgz')"],
       outputDirectory: 'dist',
     },
   }))
 
   try {
     await buildSite({ toolsDir, catalogDir, outputDir })
+    assert.equal(await readFile(path.join(outputDir, 'packages', 'p2p-diagnostics-cli-0.1.0.tgz'), 'utf8'), 'tgz')
     const headers = await readFile(path.join(outputDir, '_headers'), 'utf8')
     assert.match(headers, /^\/tools\/p2p-network-diagnostics\/\*/m)
-    assert.match(headers, /^\/tools\/p2p-network-diagnostics\/cli\/\*/m)
+    assert.match(headers, /^\/packages\/\*/m)
+    assert.doesNotMatch(headers, /^\/tools\/p2p-network-diagnostics\/cli\/\*/m)
     assert.match(headers, /Cache-Control: public, max-age=31536000, immutable/)
     assert.match(headers, /X-Content-Type-Options: nosniff/)
   } finally {

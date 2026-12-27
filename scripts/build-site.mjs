@@ -143,6 +143,16 @@ export async function buildSite({
       throw new Error(`Tool ${slug} output at ${toolOutputDir} must contain index.html: ${error.message}`, { cause: error })
     }
     await cp(toolOutputDir, path.join(resolvedOutputDir, 'tools', slug), { recursive: true })
+    const cliPkgDir = path.join(toolDir, 'dist-cli')
+    try {
+      if ((await stat(cliPkgDir)).isDirectory()) {
+        const packagesOutputDir = path.join(resolvedOutputDir, 'packages')
+        await mkdir(packagesOutputDir, { recursive: true })
+        await cp(cliPkgDir, packagesOutputDir, { recursive: true })
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
     tools.push({
       slug,
       category: metadata.category,
@@ -175,7 +185,7 @@ export async function buildSite({
       '  Referrer-Policy: no-referrer',
       "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
       '',
-      '/tools/p2p-network-diagnostics/cli/*',
+      '/packages/*',
       '  Cache-Control: public, max-age=31536000, immutable',
       '  X-Content-Type-Options: nosniff',
       '',

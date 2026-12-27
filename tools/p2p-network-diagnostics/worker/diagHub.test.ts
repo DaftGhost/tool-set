@@ -83,7 +83,7 @@ function createHarness(initialNow = 1_700_000_000_000) {
   }
 
   function extractCliToken(cliCommand: string): string {
-    const match = cliCommand.match(/--token\s+([0-9a-f]+)/i)
+    const match = cliCommand.match(/-t\s+([A-Za-z0-9_-]+)/)
     if (!match) throw new Error('Missing cliToken in command')
     return match[1]!
   }
@@ -96,8 +96,8 @@ function createHarness(initialNow = 1_700_000_000_000) {
     return serverSockets.at(-1)!
   }
 
-  async function connectCli(roomId: string, cliToken: string) {
-    const res = await hub.fetch(new Request(`https://p2p-diag.internal/rooms/${roomId}/ws/cli`, {
+  async function connectCli(_roomId: string, cliToken: string) {
+    const res = await hub.fetch(new Request('https://p2p-diag.internal/ws/cli', {
       headers: { authorization: `Bearer ${cliToken}` },
     }))
     expect(res.status).toBe(101)
@@ -124,7 +124,11 @@ describe('P2pDiagHub single-instance SQLite Durable Object', () => {
     for (let i = 0; i < DEFAULT_MAX_ROOMS; i += 1) {
       const created = await h.createRoom(`Host-${i}`)
       expect(created.status).toBe(201)
-      if (i === 0) firstRoomId = created.data.roomId
+      if (i === 0) {
+        firstRoomId = created.data.roomId
+        expect(h.extractCliToken(created.data.cliCommand)).toMatch(/^[A-Za-z0-9_-]{22}$/)
+        expect(created.data.cliCommand).not.toMatch(/--room|--server/)
+      }
     }
     const overflowRoom = await h.createRoom('Overflow')
     expect(overflowRoom.status).toBe(409)

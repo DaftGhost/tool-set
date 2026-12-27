@@ -298,6 +298,8 @@ export async function startDevelopmentSite({
 
   try {
     const proxies = Object.fromEntries(tools.map((tool) => [`/tools/${tool.slug}`, createProxyOptions(tool)]))
+    const diagTool = tools.find((tool) => tool.slug === 'p2p-network-diagnostics')
+    if (diagTool) proxies['/packages'] = createProxyOptions(diagTool)
     const publicTools = tools.map(({ slug, category, actionLabel, name, summary }) => ({
       slug,
       category,

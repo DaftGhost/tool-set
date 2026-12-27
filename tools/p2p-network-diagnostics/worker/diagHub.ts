@@ -14,15 +14,15 @@ import {
 } from '../shared/constants.ts'
 import { buildCliCommand, isValidRoomId, normalizeDisplayName, parseCliMessage } from '../shared/protocol.ts'
 import { dispatchCliMessage } from './hubCliMessages.ts'
-import { hasDuplicateDisplayName, renameActiveMember } from './hubMemberActions.ts'
+import { authenticateCliByToken, authenticateMember, hasDuplicateDisplayName, renameActiveMember } from './hubMemberActions.ts'
 import {
-  constantTimeEqual,
   createIpHasher,
   createWebSocketPair,
   defaultDisplayName,
   jsonResponse,
   parseBearerToken,
   parseWebWsToken,
+  randomBase64Url,
   randomHex,
   readIp,
   sha256Hex,
@@ -94,17 +94,48 @@ export class P2pDiagHub {
     }
   }
 
-  private async authenticateMember(roomId: string, token: string, kind: 'web' | 'cli'): Promise<MemberRow | null> {
-    const hash = await sha256Hex(token)
-    const members = this.rt.sql.exec<MemberRow>(
-      "SELECT * FROM members WHERE room_id = ? AND status = 'active'",
-      roomId,
-    ).toArray()
-    for (const member of members) {
-      const target = kind === 'web' ? member.web_token_hash : member.cli_token_hash
-      if (constantTimeEqual(hash, target)) return member
+  private async handleCliTokenUpgrade(request: Request): Promise<Response> {
+    const token = parseBearerToken(request.headers.get('authorization'))
+    const ipHash = await this.hashIp(readIp(request))
+    if (!token) {
+      if (!this.rt.checkRateLimit(ipHash, 'auth_fail', AUTH_FAILURE_RATE_LIMIT)) {
+        return jsonResponse({ error: 'RATE_LIMITED', message: '鉴权失败次数过多。' }, 429)
+      }
+      return jsonResponse({ error: 'UNAUTHORIZED', message: '缺少有效的 WebSocket 凭证。' }, 401)
     }
-    return null
+    const member = await authenticateCliByToken(this.rt, token)
+    if (!member) {
+      if (!this.rt.checkRateLimit(ipHash, 'auth_fail', AUTH_FAILURE_RATE_LIMIT)) {
+        return jsonResponse({ error: 'RATE_LIMITED', message: '鉴权失败次数过多。' }, 429)
+      }
+      return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
+    }
+    const room = this.rt.getRoom(member.room_id)
+    if (!room || room.expires_at <= this.rt.now()) {
+      if (room) this.rt.destroyRoom(room.room_id, this.activeMemberCount(room.room_id) === 0 ? 'idle-timeout' : 'expired')
+      return jsonResponse({ error: 'ROOM_NOT_FOUND', message: '房间不存在或已过期。' }, 404)
+    }
+    return this.acceptCliSocket(room.room_id, member)
+  }
+
+  private async acceptCliSocket(roomId: string, member: MemberRow): Promise<Response> {
+    const [client, server] = this.createPair()
+    const attachment: SocketAttachment = { role: 'cli', roomId, memberId: member.member_id }
+    server.serializeAttachment?.(attachment)
+    this.rt.ctx.acceptWebSocket(server, [roomId, `${roomId}:${member.member_id}`, `${roomId}:cli`, `${roomId}:cli:${member.member_id}`])
+    const now = this.rt.now()
+    this.rt.sql.exec('UPDATE members SET cli_connected = 1, last_cli_seen_at = ? WHERE room_id = ? AND member_id = ?', now, roomId, member.member_id)
+    this.rt.touchRoom(roomId)
+    this.rt.broadcastWeb(roomId, {
+      type: 'member_cli_status',
+      memberId: member.member_id,
+      cliConnected: true,
+      lastCliSeenAt: now,
+      deviceName: member.device_name,
+    })
+    // Authoritative `welcome` is sent once after `cli_hello` completes 30s rejoin matching.
+    await this.rt.scheduleNextAlarm()
+    return this.createUpgradeResponse(client)
   }
 
   private activeMemberCount(roomId: string): number {
@@ -132,7 +163,7 @@ export class P2pDiagHub {
     const roomId = `r_${randomHex(5)}`
     const memberId = `m_${randomHex(4)}`
     const webToken = randomHex(32)
-    const cliToken = randomHex(32)
+    const cliToken = randomBase64Url(16)
     const webTokenHash = await sha256Hex(webToken)
     const cliTokenHash = await sha256Hex(cliToken)
     const displayName = typeof body.displayName === 'string' && body.displayName.trim() !== ''
@@ -174,7 +205,7 @@ export class P2pDiagHub {
       memberId,
       displayName,
       webToken,
-      cliCommand: buildCliCommand(origin, roomId, cliToken),
+      cliCommand: buildCliCommand(origin, cliToken),
       maxMembers: this.rt.maxMembers,
       expiresAt: now + this.rt.maxTtlMs,
     }, 201)
@@ -188,7 +219,7 @@ export class P2pDiagHub {
     const body = await request.json().catch(() => ({})) as { displayName?: unknown }
     const memberId = `m_${randomHex(4)}`
     const webToken = randomHex(32)
-    const cliToken = randomHex(32)
+    const cliToken = randomBase64Url(16)
     const webTokenHash = await sha256Hex(webToken)
     const cliTokenHash = await sha256Hex(cliToken)
     const now = this.rt.now()
@@ -237,7 +268,7 @@ export class P2pDiagHub {
       memberId,
       displayName,
       webToken,
-      cliCommand: buildCliCommand(origin, roomId, cliToken),
+      cliCommand: buildCliCommand(origin, cliToken),
       maxMembers: room.max_members,
       expiresAt: room.created_at + this.rt.maxTtlMs,
     }, 201)
@@ -246,7 +277,7 @@ export class P2pDiagHub {
   private async handleLeaveRoom(roomId: string, request: Request): Promise<Response> {
     const token = parseBearerToken(request.headers.get('authorization'))
     if (!token) return jsonResponse({ error: 'UNAUTHORIZED', message: '缺少有效凭证。' }, 401)
-    const member = await this.authenticateMember(roomId, token, 'web')
+    const member = await authenticateMember(this.rt, roomId, token, 'web')
     if (!member) return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
 
     const now = this.rt.now()
@@ -273,7 +304,7 @@ export class P2pDiagHub {
   private async handleRenameMember(roomId: string, request: Request): Promise<Response> {
     const token = parseBearerToken(request.headers.get('authorization'))
     if (!token) return jsonResponse({ error: 'UNAUTHORIZED', message: '缺少有效凭证。' }, 401)
-    const member = await this.authenticateMember(roomId, token, 'web')
+    const member = await authenticateMember(this.rt, roomId, token, 'web')
     if (!member) return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
     const body = await request.json().catch(() => ({})) as { displayName?: unknown }
     const result = renameActiveMember(this.rt, roomId, member.member_id, body.displayName)
@@ -285,7 +316,7 @@ export class P2pDiagHub {
   private async handleRetest(roomId: string, request: Request): Promise<Response> {
     const token = parseBearerToken(request.headers.get('authorization'))
     if (!token) return jsonResponse({ error: 'UNAUTHORIZED', message: '缺少有效凭证。' }, 401)
-    const member = await this.authenticateMember(roomId, token, 'web')
+    const member = await authenticateMember(this.rt, roomId, token, 'web')
     if (!member) return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
     const body = await request.json().catch(() => ({})) as { targetMemberId?: unknown }
     const targetMemberId = typeof body.targetMemberId === 'string' ? body.targetMemberId : undefined
@@ -313,7 +344,7 @@ export class P2pDiagHub {
       }
       return jsonResponse({ error: 'UNAUTHORIZED', message: '缺少有效的 WebSocket 凭证。' }, 401)
     }
-    const member = await this.authenticateMember(roomId, token, role)
+    const member = await authenticateMember(this.rt, roomId, token, role)
     if (!member) {
       if (!this.rt.checkRateLimit(ipHash, 'auth_fail', AUTH_FAILURE_RATE_LIMIT)) {
         return jsonResponse({ error: 'RATE_LIMITED', message: '鉴权失败次数过多。' }, 429)
@@ -321,34 +352,22 @@ export class P2pDiagHub {
       return jsonResponse({ error: 'UNAUTHORIZED', message: '凭证无效或已失效。' }, 401)
     }
 
-    const [client, server] = this.createPair()
-    const attachment: SocketAttachment = { role, roomId, memberId: member.member_id }
-    server.serializeAttachment?.(attachment)
-    this.rt.ctx.acceptWebSocket(server, [roomId, `${roomId}:${member.member_id}`, `${roomId}:${role}`, `${roomId}:${role}:${member.member_id}`])
-
     if (role === 'web') {
+      const [client, server] = this.createPair()
+      const attachment: SocketAttachment = { role, roomId, memberId: member.member_id }
+      server.serializeAttachment?.(attachment)
+      this.rt.ctx.acceptWebSocket(server, [roomId, `${roomId}:${member.member_id}`, `${roomId}:web`, `${roomId}:web:${member.member_id}`])
       this.rt.sendJson(server, { type: 'room_snapshot', snapshot: buildRoomSnapshot(this.rt.sql, room, member.member_id) })
       return this.createUpgradeResponse(client, WS_WEB_SUBPROTOCOL)
     }
 
-    const now = this.rt.now()
-    this.rt.sql.exec('UPDATE members SET cli_connected = 1, last_cli_seen_at = ? WHERE room_id = ? AND member_id = ?', now, roomId, member.member_id)
-    this.rt.touchRoom(roomId)
-    this.rt.broadcastWeb(roomId, {
-      type: 'member_cli_status',
-      memberId: member.member_id,
-      cliConnected: true,
-      lastCliSeenAt: now,
-      deviceName: member.device_name,
-    })
-    // Authoritative `welcome` is sent once after `cli_hello` completes 30s rejoin matching.
-    await this.rt.scheduleNextAlarm()
-    return this.createUpgradeResponse(client)
+    return this.acceptCliSocket(roomId, member)
   }
 
   async fetch(request: Request): Promise<Response> {
     const pathname = new URL(request.url).pathname
     if (request.method === 'POST' && pathname === '/rooms') return this.handleCreateRoom(request)
+    if (request.method === 'GET' && pathname === '/ws/cli') return this.handleCliTokenUpgrade(request)
 
     const match = pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{6,32})\/(join|leave|retest|member|ws\/web|ws\/cli)$/)
     if (!match) return jsonResponse({ error: 'NOT_FOUND', message: '接口不存在。' }, 404)

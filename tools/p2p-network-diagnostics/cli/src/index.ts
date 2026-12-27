@@ -1,27 +1,25 @@
 import { parseArgs } from 'node:util'
 import { DEFAULT_MAX_CONCURRENCY_PER_DEVICE, TOOL_VERSION } from '../../shared/constants.ts'
 import type { DisconnectReason } from '../../shared/protocol.ts'
+import { BUILTIN_SERVER_ORIGIN } from './buildConfig.ts'
 import { getDeviceName } from './network.ts'
 import { DiagRoomClient } from './roomClient.ts'
 import { LocalTempStorage } from './storage.ts'
 import { TerminalTui } from './tui.ts'
-
-export const DEFAULT_SERVER_ORIGIN = 'https://tool-set.example.workers.dev'
 
 function printHelp(): void {
   process.stdout.write([
     `P2P 网络诊断 CLI v${TOOL_VERSION}`,
     '',
     '用法:',
-    '  p2p-network-diagnostics --room <roomId> --token <cliToken> [选项]',
+    '  p2p-diagnostics-cli -t <token> [选项]',
     '',
     '选项:',
-    '  --room <id>                 房间 ID（必填）',
-    '  --token <hex>               房间成员绑定的连接凭证（必填）',
-    '  --server <origin>           房间服务地址（必填，通常由网页命令自动传入）',
-    `  --max-concurrency <n>       单设备最大并发探测路径数（默认: ${DEFAULT_MAX_CONCURRENCY_PER_DEVICE}）`,
-    '  --version                   显示版本号',
-    '  --help                      显示帮助信息',
+    '  -t, --token <token>         房间成员绑定的连接凭证（必填）',
+    '  -s, --server <origin>       覆盖内置房间服务地址（可选）',
+    `  -c, --max-concurrency <n>   单设备最大并发探测路径数（默认: ${DEFAULT_MAX_CONCURRENCY_PER_DEVICE}）`,
+    '  -v, --version               显示版本号',
+    '  -h, --help                  显示帮助信息',
     '',
   ].join('\n'))
 }
@@ -30,12 +28,11 @@ export async function main(argv: string[]): Promise<void> {
   const { values } = parseArgs({
     args: argv,
     options: {
-      room: { type: 'string' },
-      token: { type: 'string' },
-      server: { type: 'string', default: DEFAULT_SERVER_ORIGIN },
-      'max-concurrency': { type: 'string', default: String(DEFAULT_MAX_CONCURRENCY_PER_DEVICE) },
-      version: { type: 'boolean', default: false },
-      help: { type: 'boolean', default: false },
+      token: { type: 'string', short: 't' },
+      server: { type: 'string', short: 's' },
+      'max-concurrency': { type: 'string', short: 'c', default: String(DEFAULT_MAX_CONCURRENCY_PER_DEVICE) },
+      version: { type: 'boolean', short: 'v', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
     },
     allowPositionals: false,
   })
@@ -44,10 +41,11 @@ export async function main(argv: string[]): Promise<void> {
     process.stdout.write(`${TOOL_VERSION}\n`)
     return
   }
-  if (values.help || !values.room || !values.token || !values.server || values.server === DEFAULT_SERVER_ORIGIN) {
+  const serverOrigin = (values.server || process.env.P2P_DIAG_SERVER_ORIGIN || BUILTIN_SERVER_ORIGIN).trim().replace(/\/+$/, '')
+  if (values.help || !values.token || !serverOrigin) {
     printHelp()
     if (!values.help) {
-      process.stderr.write('错误: 必须提供 --room、--token 与 --server 参数（请直接复制网页上的 npx 命令）。\n')
+      process.stderr.write('错误: 必须提供 -t/--token，并确保服务地址已内置或通过 -s/--server 指定。\n')
       process.exitCode = 1
     }
     return
@@ -78,7 +76,7 @@ export async function main(argv: string[]): Promise<void> {
   tui = new TerminalTui(
     {
       version: TOOL_VERSION,
-      roomId: values.room,
+      roomId: '连接中…',
       displayName: '连接中…',
       deviceName: getDeviceName(),
       memberCount: 1,
@@ -111,8 +109,7 @@ export async function main(argv: string[]): Promise<void> {
   )
 
   client = new DiagRoomClient({
-    serverOrigin: values.server,
-    roomId: values.room,
+    serverOrigin,
     cliToken: values.token,
     maxConcurrency: Number.isInteger(maxConcurrency) && maxConcurrency >= 1 && maxConcurrency <= 8
       ? maxConcurrency

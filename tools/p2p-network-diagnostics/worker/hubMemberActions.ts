@@ -1,6 +1,40 @@
 import { normalizeDisplayName } from '../shared/protocol.ts'
+import { constantTimeEqual, sha256Hex } from './hubHelpers.ts'
 import type { MemberRow } from './hubQueries.ts'
 import type { DiagHubRuntime } from './hubRuntime.ts'
+
+export async function authenticateMember(
+  rt: DiagHubRuntime,
+  roomId: string,
+  token: string,
+  kind: 'web' | 'cli',
+): Promise<MemberRow | null> {
+  const hash = await sha256Hex(token)
+  const members = rt.sql.exec<MemberRow>(
+    "SELECT * FROM members WHERE room_id = ? AND status = 'active'",
+    roomId,
+  ).toArray()
+  for (const member of members) {
+    const target = kind === 'web' ? member.web_token_hash : member.cli_token_hash
+    if (constantTimeEqual(hash, target)) return member
+  }
+  return null
+}
+
+export async function authenticateCliByToken(
+  rt: DiagHubRuntime,
+  token: string,
+): Promise<MemberRow | null> {
+  const hash = await sha256Hex(token)
+  const rows = rt.sql.exec<MemberRow>(
+    "SELECT * FROM members WHERE status = 'active' AND cli_token_hash = ?",
+    hash,
+  ).toArray()
+  for (const member of rows) {
+    if (constantTimeEqual(hash, member.cli_token_hash)) return member
+  }
+  return null
+}
 
 export function hasDuplicateDisplayName(
   rt: DiagHubRuntime,

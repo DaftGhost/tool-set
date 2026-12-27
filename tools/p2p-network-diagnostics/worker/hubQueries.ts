@@ -202,6 +202,7 @@ export function ensureDiagSchema(sql: SqlStorageLike): void {
   sql.exec('CREATE INDEX IF NOT EXISTS idx_probe_paths_state ON probe_paths(room_id, state)')
   sql.exec('CREATE INDEX IF NOT EXISTS idx_candidates_member ON candidates(room_id, member_id)')
   sql.exec('CREATE INDEX IF NOT EXISTS idx_pending_pairs_members ON pending_pairs(room_id, member_a, member_b)')
+  sql.exec('CREATE INDEX IF NOT EXISTS idx_members_cli_token ON members(cli_token_hash)')
   // Forward-compatible migration for existing local Durable Object SQLite state.
   for (const alter of [
     "ALTER TABLE members ADD COLUMN display_name_norm TEXT NOT NULL DEFAULT ''",

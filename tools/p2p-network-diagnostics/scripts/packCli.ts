@@ -8,7 +8,7 @@ import { CLI_TARBALL_NAME, TOOL_VERSION } from '../shared/constants.ts'
 const toolRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const cliDir = path.join(toolRoot, 'cli')
 const cliDistDir = path.join(cliDir, 'dist')
-const outDir = path.join(toolRoot, 'dist', 'cli')
+const outDir = path.join(toolRoot, 'dist-cli')
 const outFile = path.join(outDir, CLI_TARBALL_NAME)
 
 function collectFiles(dir: string, prefix: string): { archivePath: string; fullPath: string; mode: number }[] {
@@ -62,6 +62,9 @@ function buildTarball(files: { archivePath: string; fullPath: string; mode: numb
 
 fs.rmSync(cliDistDir, { recursive: true, force: true })
 execFileSync('pnpm', ['exec', 'tsc', '-p', 'cli/tsconfig.json'], { cwd: toolRoot, stdio: 'inherit' })
+const serverOrigin = (process.env.P2P_DIAG_SERVER_ORIGIN ?? '').trim().replace(/\/+$/, '')
+const buildConfigOut = path.join(cliDistDir, 'cli', 'src', 'buildConfig.js')
+fs.writeFileSync(buildConfigOut, `export const BUILTIN_SERVER_ORIGIN = ${JSON.stringify(serverOrigin)}\n`)
 fs.chmodSync(path.join(cliDir, 'bin', 'p2p-diag.mjs'), 0o755)
 fs.mkdirSync(outDir, { recursive: true })
 

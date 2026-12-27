@@ -7,7 +7,6 @@ import type { LocalTempStorage } from './storage.ts'
 
 export interface RoomClientOptions {
   serverOrigin: string
-  roomId: string
   cliToken: string
   maxConcurrency?: number
   storage: LocalTempStorage
@@ -16,6 +15,7 @@ export interface RoomClientOptions {
 }
 
 export interface ClientUiSnapshot {
+  roomId: string
   displayName: string
   deviceName: string
   memberCount: number
@@ -33,6 +33,7 @@ export class DiagRoomClient {
   private readonly runningProbes = new Map<string, { sessionId: string; localCandidateId: string; controller: AbortController; progress: ProbeProgressUpdate }>()
   private ws: WebSocket | null = null
   private closing = false
+  private roomId = '连接中…'
   private memberId = ''
   private displayName = '连接中…'
   private readonly deviceName = getDeviceName()
@@ -51,6 +52,7 @@ export class DiagRoomClient {
 
   private emitState(wsStatus: ClientUiSnapshot['wsStatus']): void {
     this.options.onStateChange({
+      roomId: this.roomId,
       displayName: this.displayName,
       deviceName: this.deviceName,
       memberCount: this.memberCount,
@@ -77,7 +79,7 @@ export class DiagRoomClient {
 
   connect(): void {
     const base = this.options.serverOrigin.replace(/\/+$/, '').replace(/^http/, 'ws')
-    const url = `${base}${API_PREFIX}/rooms/${encodeURIComponent(this.options.roomId)}/ws/cli`
+    const url = `${base}${API_PREFIX}/ws/cli`
     this.emitState('connecting')
     this.options.storage.log('INFO', `正在连接房间服务: ${url}`)
 
@@ -153,6 +155,7 @@ export class DiagRoomClient {
 
   private async handleMessage(message: ServerToCliMessage): Promise<void> {
     if (message.type === 'welcome') {
+      this.roomId = message.roomId
       this.memberId = message.memberId
       this.displayName = message.displayName
       this.memberCount = message.memberCount
@@ -266,7 +269,7 @@ export class DiagRoomClient {
     this.completedPathsInBatch += 1
 
     await this.options.storage.saveBatchPath(
-      this.options.roomId,
+      this.roomId,
       assign.generation,
       {
         pathKey: assign.pathKey,

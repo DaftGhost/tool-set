@@ -230,10 +230,10 @@ export function isValidRoomId(roomId: string): boolean {
   return /^[a-z0-9_-]{6,32}$/i.test(roomId)
 }
 
-export function buildCliCommand(origin: string, roomId: string, cliToken: string): string {
+export function buildCliCommand(origin: string, cliToken: string): string {
   const normalizedOrigin = origin.replace(/\/+$/, '')
   const packageUrl = `${normalizedOrigin}${CLI_ASSET_PREFIX}/${CLI_TARBALL_NAME}`
-  return `npx --yes ${packageUrl} --room ${roomId} --token ${cliToken} --server ${normalizedOrigin}`
+  return `npx -y ${packageUrl} -t ${cliToken}`
 }
 
 const VALID_CANDIDATE_KINDS: Record<string, true> = {

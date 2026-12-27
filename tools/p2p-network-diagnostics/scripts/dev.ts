@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { connect, createServer as createNetServer } from 'node:net'
 import path from 'node:path'
@@ -99,8 +100,31 @@ try {
     await delay(100)
   }
   if (!stopping) {
+    const rootPort = process.env.TOOL_HMR_CLIENT_PORT || String(port)
+    const devOrigin = (process.env.P2P_DIAG_SERVER_ORIGIN ?? '').trim() || `http://${values.host}:${rootPort}`
+    execFileSync(process.execPath, ['--experimental-strip-types', 'scripts/packCli.ts'], {
+      stdio: 'inherit',
+      env: { ...process.env, P2P_DIAG_SERVER_ORIGIN: devOrigin },
+    })
     frontend = await createServer({
       base: values.base,
+      plugins: [{
+        name: 'serve-cli-packages',
+        configureServer(server) {
+          server.middlewares.use('/packages', (req, res, next) => {
+            if (req.method !== 'GET' && req.method !== 'HEAD') { next(); return }
+            const reqPath = (req.url ?? '/').split('?')[0] ?? '/'
+            const filename = path.basename(reqPath)
+            if (!filename.endsWith('.tgz')) { next(); return }
+            const filePath = path.join(process.cwd(), 'dist-cli', filename)
+            if (!fs.existsSync(filePath)) { next(); return }
+            res.setHeader('content-type', 'application/gzip')
+            res.setHeader('cache-control', 'no-store')
+            if (req.method === 'HEAD') { res.end(); return }
+            fs.createReadStream(filePath).pipe(res)
+          })
+        },
+      }],
       server: {
         host: values.host,
         port,

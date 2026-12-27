@@ -59,6 +59,14 @@ export function randomHex(byteLength: number): string {
   return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
 }
 
+export function randomBase64Url(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength)
+  crypto.getRandomValues(bytes)
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
 export async function sha256Hex(value: string): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', textEncoder.encode(value)))
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -112,13 +120,13 @@ export function parseWebWsToken(headerValue: string | null): string | null {
   const authEntry = entries.find((item) => item.startsWith(WS_AUTH_PROTOCOL_PREFIX))
   if (!authEntry) return null
   const token = authEntry.slice(WS_AUTH_PROTOCOL_PREFIX.length)
-  if (!/^[0-9a-f]{16,128}$/i.test(token)) return null
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(token)) return null
   return token
 }
 
 export function parseBearerToken(headerValue: string | null): string | null {
   if (!headerValue) return null
-  const match = headerValue.match(/^Bearer\s+([0-9a-f]{16,128})$/i)
+  const match = headerValue.match(/^Bearer\s+([A-Za-z0-9_-]{16,128})$/)
   return match ? match[1]! : null
 }
 
