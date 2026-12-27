@@ -152,10 +152,16 @@ describe('P2P network diagnostics Web UI', () => {
         />
       </>,
     )
-    expect(screen.getByText('当前成员：2 人')).toBeInTheDocument()
+    expect(screen.getByText('房间号')).toBeInTheDocument()
+    expect(screen.getByText('r_abc')).toBeInTheDocument()
+    expect(screen.getByText('当前成员')).toBeInTheDocument()
+    expect(screen.getByText('2 人')).toBeInTheDocument()
+    expect(screen.getByText('昵称')).toBeInTheDocument()
+    expect(screen.getByText('本机 CLI')).toBeInTheDocument()
+    expect(screen.getByText('已连接')).toBeInTheDocument()
     expect(screen.queryByText('2/8')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '关闭房间' })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /Alice\s*编辑/ }))
+    await user.click(screen.getByRole('button', { name: /昵称.*Alice.*编辑/ }))
     const input = screen.getByLabelText('编辑昵称')
     await user.clear(input)
     await user.type(input, 'Alice-PC')
